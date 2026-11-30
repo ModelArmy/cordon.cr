@@ -123,6 +123,17 @@ describe Cordon::SandboxExec do
       profile.should contain("/tmp/sbx_does_not_exist_yet")
     end
 
+    it "grants the GPU user clients by name when allow_gpu is true" do
+      policy = Cordon::Policy.build { |p| p.allow_gpu = true }
+      profile = runner.generate_profile(policy)
+      profile.should contain(%((allow iokit-open (iokit-user-client-class "AGXDeviceUserClient" "IOGPUDeviceUserClient"))))
+    end
+
+    it "grants no IOKit access by default or as a blanket" do
+      runner.generate_profile(base_policy).should_not contain("iokit-open")
+      runner.generate_profile(Cordon::Policy.build { |p| p.allow_gpu = true }).should_not contain("(allow iokit-open)")
+    end
+
     it "grants network access when allow_network is true" do
       policy = Cordon::Policy.build { |p| p.allow_network = true }
       profile = runner.generate_profile(policy)

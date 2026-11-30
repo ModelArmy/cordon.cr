@@ -47,6 +47,7 @@ module Cordon
     private def self.cmd_run(argv : Array(String)) : Int32
       policy_path = nil
       allow_network_override = nil
+      allow_gpu_override = nil
       preset_names = [] of String
       ruby_path = nil
       ruby_gem_env = false
@@ -86,6 +87,14 @@ module Cordon
 
         opts.on("--no-network", "Override policy: deny network access") do
           allow_network_override = false
+        end
+
+        opts.on("--gpu", "Override policy: permit GPU access (CUDA on Linux, Metal on macOS)") do
+          allow_gpu_override = true
+        end
+
+        opts.on("--no-gpu", "Override policy: deny GPU access") do
+          allow_gpu_override = false
         end
 
         opts.on("--add PRESET", "Merge a named preset into the policy (e.g. brew)") do |name|
@@ -144,9 +153,7 @@ module Cordon
         merged = policy.merge(all_presets)
 
         # Apply CLI overrides on top of the policy file and presets.
-        if override = allow_network_override
-          merged.allow_network = override
-        end
+        apply_access_overrides(merged, allow_network_override, allow_gpu_override)
         merged = apply_env_flags(merged, env_flags)
 
         begin
@@ -254,10 +261,7 @@ module Cordon
 
         case platform
         when "linux"
-          runner = Bwrap.new
-          STDERR.puts "Note: bwrap is not available on this host — output is for reference only." unless runner.available?
-          puts "# bwrap invocation:"
-          puts runner.build_argv(placeholder, effective).join(" \\\n  ")
+          return inspect_linux(placeholder, effective)
         when "macos"
           runner = SandboxExec.new
           STDERR.puts "Note: sandbox-exec is not available on this host — output is for reference only." unless runner.available?
@@ -281,6 +285,21 @@ module Cordon
 
         0
       end
+    end
+
+    # Prints the bwrap invocation for *policy*; returns 1 with the reason on
+    # STDERR when the policy cannot be applied on this host (allow_gpu looks
+    # for NVIDIA device nodes in the host's /dev).
+    private def self.inspect_linux(command : Array(String), policy : Policy) : Int32
+      runner = Bwrap.new
+      STDERR.puts "Note: bwrap is not available on this host — output is for reference only." unless runner.available?
+      argv = runner.build_argv(command, policy)
+      puts "# bwrap invocation:"
+      puts argv.join(" \\\n  ")
+      0
+    rescue ex : PolicyError
+      STDERR.puts "cordon inspect: #{ex.message}"
+      1
     end
 
     # ── cordon check ─────────────────────────────────────────────────────────
@@ -437,6 +456,13 @@ module Cordon
       end
     end
 
+    # Sets *policy*'s network and GPU access to the given values; a nil
+    # leaves the policy's own value.
+    private def self.apply_access_overrides(policy : Policy, network : Bool?, gpu : Bool?) : Nil
+      policy.allow_network = network unless network.nil?
+      policy.allow_gpu = gpu unless gpu.nil?
+    end
+
     # Returns the names among *flags* that override or remove a variable
     # *presets* set. Such a flag moves the variable but not the preset's
     # grants, which stay, while the new value gets none.
@@ -513,15 +539,17 @@ module Cordon
     end
 
     # All available preset names, used for --add validation and error messages.
-    KNOWN_PRESETS = %w[brew system]
+    KNOWN_PRESETS = %w[brew system system-dev cuda]
 
     # Maps a preset name to the appropriate Policy for the current platform.
     # Returns nil for unknown preset names; returns nil (with a warning) for
     # presets not supported on the current platform.
     private def self.resolve_preset(name : String) : Policy?
       case name
-      when "brew"   then preset_brew
-      when "system" then preset_system
+      when "brew"       then preset_brew
+      when "system"     then preset_system
+      when "system-dev" then preset_system_dev
+      when "cuda"       then preset_cuda
       end
     end
 
@@ -551,7 +579,12 @@ module Cordon
           return
         end
 
-        preset = resolve_preset(name)
+        begin
+          preset = resolve_preset(name)
+        rescue ex : PolicyError
+          STDERR.puts "#{cmd}: preset #{name.inspect}: #{ex.message}"
+          return
+        end
         if preset.nil?
           STDERR.puts "#{cmd}: preset #{name.inspect} is not supported on this platform."
           return
@@ -627,8 +660,20 @@ module Cordon
       nil
     end
 
+    private def self.preset_cuda : Policy?
+      Preset::Cuda.for_current_platform
+    rescue UnsupportedPlatformError
+      nil
+    end
+
     private def self.preset_system : Policy?
       Preset::System.for_current_platform
+    rescue UnsupportedPlatformError
+      nil
+    end
+
+    private def self.preset_system_dev : Policy?
+      Preset::SystemDev.for_current_platform
     rescue UnsupportedPlatformError
       nil
     end
@@ -686,6 +731,9 @@ module Cordon
           cordon run --ruby $(rbenv which ruby) -- ruby script.rb
           cordon run --ruby $(which ruby) --ruby-gem-env -- ruby script.rb
           cordon run --python $(which python3) -- python3 script.py
+          cordon run --add brew --add system --add cuda --gpu -- bin/train --device cuda
+          cordon run --add brew --add system --gpu -- bin/train --device metal
+          cordon run --policy policy.json --add system --add system-dev -- cc -o hello hello.c
           cordon run --python-venv .venv -- python3 script.py
           cordon run --add brew --add system --crystal-cache ~/.cache/cordon/crystal -- crystal spec
           cordon run --add brew --add system --crystal-cache shared -- crystal spec

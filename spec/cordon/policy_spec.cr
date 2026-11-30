@@ -15,6 +15,10 @@ describe Cordon::Policy do
       Cordon::Policy.new.allow_network?.should be_false
     end
 
+    it "defaults allow_gpu to false" do
+      Cordon::Policy.new.allow_gpu?.should be_false
+    end
+
     it "defaults new_session to true" do
       Cordon::Policy.new.new_session?.should be_true
     end
@@ -69,6 +73,12 @@ describe Cordon::Policy do
       policy = Cordon::Policy.from_json(%({"allow_network":true}))
       policy.allow_network?.should be_true
     end
+
+    it "round-trips allow_gpu through JSON" do
+      policy = Cordon::Policy.from_json(%({"allow_gpu":true}))
+      policy.allow_gpu?.should be_true
+      Cordon::Policy.from_json(policy.to_json).allow_gpu?.should be_true
+    end
   end
 
   describe "#merge" do
@@ -92,6 +102,14 @@ describe Cordon::Policy do
       a.merge(b).allow_network?.should be_true
       b.merge(a).allow_network?.should be_true
       a.merge(a).allow_network?.should be_false
+    end
+
+    it "allow_gpu is true if either is true" do
+      a = Cordon::Policy.new
+      b = Cordon::Policy.build { |p| p.allow_gpu = true }
+      a.merge(b).allow_gpu?.should be_true
+      b.merge(a).allow_gpu?.should be_true
+      a.merge(a).allow_gpu?.should be_false
     end
 
     it "new_session is true if either is true" do

@@ -45,6 +45,16 @@ module Cordon
     @[JSON::Field(key: "allow_network")]
     property? allow_network : Bool = false
 
+    # Whether the sandboxed command may use the GPU: CUDA on Linux (NVIDIA)
+    # and Metal on macOS (Apple silicon). Default: false.
+    #
+    # Raises PolicyError when the command is run on a platform without
+    # verified GPU support (Windows, Intel Macs), or on Linux when the
+    # NVIDIA device nodes are missing. Grants the device interface only:
+    # the CUDA toolkit libraries are Preset::Cuda's.
+    @[JSON::Field(key: "allow_gpu")]
+    property? allow_gpu : Bool = false
+
     # Directory the sandboxed command starts in; nil keeps the caller's.
     # Grants nothing: it must fall within one of the path lists.
     @[JSON::Field(key: "working_dir")]
@@ -99,7 +109,7 @@ module Cordon
     #
     # Merge rules:
     # - Arrays (paths, unset_env): union, duplicates removed, order preserved.
-    # - allow_network: true if either policy allows it (OR semantics).
+    # - allow_network, allow_gpu: true if either policy allows it (OR semantics).
     # - new_session: true if either policy requires it (OR semantics — safer).
     # - working_dir: *other* wins if set, otherwise self is kept.
     # - env: merged; *other* wins on key collision.
@@ -110,6 +120,7 @@ module Cordon
       merged.tmpfs_paths = (@tmpfs_paths + other.tmpfs_paths).uniq
       merged.unset_env = (@unset_env + other.unset_env).uniq
       merged.allow_network = @allow_network || other.allow_network?
+      merged.allow_gpu = @allow_gpu || other.allow_gpu?
       merged.new_session = @new_session || other.new_session?
       merged.working_dir = other.working_dir || @working_dir
       merged.env = @env.merge(other.env)

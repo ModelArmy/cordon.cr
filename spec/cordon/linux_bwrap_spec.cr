@@ -1,10 +1,79 @@
 require "../spec_helper"
+require "file_utils"
+
+# Whether this host has the NVIDIA device nodes allow_gpu binds.
+private def nvidia_nodes_for_bwrap_spec? : Bool
+  Cordon::Bwrap.gpu_device_nodes
+  true
+rescue Cordon::PolicyError
+  false
+end
+
+# Yields a temporary directory holding an empty file for each of *names*,
+# standing in for /dev.
+private def with_fake_nvidia_dev_dir(names : Array(String), & : String ->) : Nil
+  dir = File.tempname("cordon_dev")
+  Dir.mkdir_p(dir)
+  begin
+    names.each { |name| File.write(File.join(dir, name), "") }
+    yield dir
+  ensure
+    FileUtils.rm_rf(dir)
+  end
+end
 
 describe Cordon::Bwrap do
   runner = Cordon::Bwrap.new
   base_policy = Cordon::Policy.new
 
+  describe ".gpu_device_nodes" do
+    it "lists the per-GPU nodes in numeric order, then the shared nodes" do
+      with_fake_nvidia_dev_dir(%w[nvidia0 nvidia10 nvidia2 nvidiactl nvidia-uvm nvidia-uvm-tools nvidia-modeset]) do |dir|
+        Cordon::Bwrap.gpu_device_nodes(dir).should eq(%w[nvidia0 nvidia2 nvidia10 nvidiactl nvidia-uvm])
+      end
+    end
+
+    it "names the shared nodes that are missing" do
+      with_fake_nvidia_dev_dir(%w[nvidia0 nvidiactl]) do |dir|
+        expect_raises(Cordon::PolicyError, /nvidia-uvm/) { Cordon::Bwrap.gpu_device_nodes(dir) }
+      end
+    end
+
+    it "raises when there is no per-GPU node" do
+      with_fake_nvidia_dev_dir(%w[nvidiactl nvidia-uvm]) do |dir|
+        expect_raises(Cordon::PolicyError, /nvidia<N>/) { Cordon::Bwrap.gpu_device_nodes(dir) }
+      end
+    end
+
+    it "raises when the directory does not exist" do
+      expect_raises(Cordon::PolicyError, /allow_gpu/) { Cordon::Bwrap.gpu_device_nodes("/nonexistent/dev") }
+    end
+  end
+
   describe "#build_argv" do
+    it "binds the NVIDIA device nodes with --dev-bind when allow_gpu is set" do
+      with_fake_nvidia_dev_dir(%w[nvidia0 nvidiactl nvidia-uvm]) do |dir|
+        argv = Cordon::Bwrap.new(dir).build_argv(["echo"], Cordon::Policy.build { |p| p.allow_gpu = true })
+        binds = argv.each_cons(3).select { |trio| trio.first == "--dev-bind" }.to_a
+        binds.should eq(%w[nvidia0 nvidiactl nvidia-uvm].map { |name| ["--dev-bind", File.join(dir, name), "/dev/#{name}"] })
+        (argv.index!("--dev") < argv.index!("--dev-bind")).should be_true
+      end
+    end
+
+    it "binds no device node by default" do
+      with_fake_nvidia_dev_dir(%w[nvidia0 nvidiactl nvidia-uvm]) do |dir|
+        Cordon::Bwrap.new(dir).build_argv(["echo"], base_policy).should_not contain("--dev-bind")
+      end
+    end
+
+    it "raises PolicyError when allow_gpu is set and the nodes are missing" do
+      with_fake_nvidia_dev_dir([] of String) do |dir|
+        expect_raises(Cordon::PolicyError, /allow_gpu/) do
+          Cordon::Bwrap.new(dir).build_argv(["echo"], Cordon::Policy.build { |p| p.allow_gpu = true })
+        end
+      end
+    end
+
     it "starts with the bwrap binary" do
       runner.build_argv(["echo", "hi"], base_policy).first.should eq("bwrap")
     end
@@ -227,6 +296,21 @@ describe Cordon::Bwrap do
       File.realpath(Dir.tempdir)
     rescue File::Error
       Dir.tempdir
+    end
+
+    it "shows the NVIDIA device nodes inside the sandbox only when allow_gpu is set" do
+      pending!(pending_reason) unless runner.available?
+      pending!("no NVIDIA device nodes on this host") unless nvidia_nodes_for_bwrap_spec?
+
+      policy = base_policy.merge(Cordon::Preset::System::LINUX)
+      char_device = ->(path : String) { ["/usr/bin/test", "-c", path] }
+
+      runner.run(char_device.call("/dev/null"), policy).success?.should be_true
+      runner.run(char_device.call("/dev/nvidiactl"), policy).success?.should be_false
+
+      with_gpu = policy.merge(Cordon::Policy.build { |p| p.allow_gpu = true })
+      runner.run(char_device.call("/dev/nvidiactl"), with_gpu).success?.should be_true
+      runner.run(char_device.call("/dev/nvidia-uvm"), with_gpu).success?.should be_true
     end
 
     it "sets policy env inside the sandbox" do

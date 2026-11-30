@@ -53,6 +53,15 @@ module Cordon
     # then die before main unless PWD lets them skip getcwd.
     DEFAULT_ENV_PASSTHROUGH = %w[PATH TERM LANG LC_ALL LANGUAGE TZ PWD]
 
+    # IOKit user clients allow_gpu opens: the generic GPU entry point and the
+    # Apple-silicon one. Metal runs with either alone; both are granted so
+    # one disappearing from a macOS release leaves the other.
+    GPU_USER_CLIENTS = %w[AGXDeviceUserClient IOGPUDeviceUserClient]
+
+    # Whether this build can run the GPU rule: its user clients are Apple
+    # silicon's.
+    APPLE_SILICON = {{ flag?(:aarch64) }}
+
     BASELINE = <<-SBPL
       ; --- process lifecycle ---
       (allow process-fork)
@@ -178,6 +187,8 @@ module Cordon
         "#{BINARY} not found. It should be present at /usr/bin/sandbox-exec on macOS."
       ) unless available?
 
+      require_gpu_support(policy)
+
       # Deliberately not cleaned up with begin/ensure: replace_process
       # never returns on success, so an ensure block would never run.
       # sandbox-exec itself reads the file after exec(2) replaces this
@@ -199,11 +210,23 @@ module Cordon
         "#{BINARY} not found. It should be present at /usr/bin/sandbox-exec on macOS."
       ) unless available?
 
+      require_gpu_support(policy)
+
       profile = generate_profile(policy)
       script = shell_wrap(command, shell)
       profile_file = File.tempfile("sbx_", ".sb", &.print(profile))
       Launch.new([BINARY, "-f", profile_file.path, "--"] + script, [profile_file.path],
         environment(policy), policy.working_dir)
+    end
+
+    # Raises PolicyError when *policy* sets allow_gpu and this build is not
+    # for Apple silicon, whose GPU classes the profile names.
+    private def require_gpu_support(policy : Policy) : Nil
+      return if APPLE_SILICON || !policy.allow_gpu?
+
+      raise PolicyError.new(
+        "allow_gpu is supported on Apple silicon only; Intel Macs' GPU classes have not been verified"
+      )
     end
 
     # Returns the environment the sandboxed command starts with:
@@ -327,6 +350,13 @@ module Cordon
             str << "  (subpath #{path.inspect})\n"
           end
           str << ")\n\n"
+        end
+
+        # ── GPU (Metal) ───────────────────────────────────────────────────
+        # Named user clients, not a blanket iokit-open, which would open
+        # every IOKit service on the machine.
+        if policy.allow_gpu?
+          str << "(allow iokit-open (iokit-user-client-class #{GPU_USER_CLIENTS.map(&.inspect).join(" ")}))\n\n"
         end
 
         # ── Network ───────────────────────────────────────────────────────

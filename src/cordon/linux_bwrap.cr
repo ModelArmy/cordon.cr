@@ -47,6 +47,31 @@ module Cordon
       /usr/share/zoneinfo
     ]
 
+    # Directory holding the NVIDIA device nodes a policy's allow_gpu binds.
+    getter dev_dir : String
+
+    def initialize(@dev_dir : String = "/dev")
+    end
+
+    # Returns the names of the NVIDIA device nodes CUDA needs, found in
+    # *dev_dir*: every per-GPU node (nvidia0, nvidia1, ...), then nvidiactl
+    # and nvidia-uvm. Raises PolicyError naming what is missing.
+    #
+    #   Cordon::Bwrap.gpu_device_nodes # => ["nvidia0", "nvidiactl", "nvidia-uvm"]
+    def self.gpu_device_nodes(dev_dir : String = "/dev") : Array(String)
+      names = Dir.exists?(dev_dir) ? Dir.children(dev_dir) : [] of String
+      gpus = names.select(&.matches?(/\Anvidia\d+\z/)).sort_by!(&.lchop("nvidia").to_i)
+      shared = %w[nvidiactl nvidia-uvm]
+      missing = shared.reject { |name| names.includes?(name) }
+      missing.unshift("nvidia<N>") if gpus.empty?
+      unless missing.empty?
+        raise PolicyError.new(
+          "allow_gpu: NVIDIA device nodes missing from #{dev_dir}: #{missing.join(", ")}. Is the NVIDIA driver loaded?"
+        )
+      end
+      gpus + shared
+    end
+
     def available? : Bool
       !Process.find_executable(BINARY).nil?
     end
@@ -77,7 +102,9 @@ module Cordon
     # Returns the full argv that would be passed to the OS.
     # Useful for inspection, dry-run output, or logging.
     #
-    # See Runner#run for *shell*'s contract. With *die_with_parent*, the
+    # See Runner#run for *shell*'s contract. Raises PolicyError when the
+    # policy sets allow_gpu and #gpu_device_nodes finds no usable GPU. With
+    # *die_with_parent*, the
     # sandboxed command is killed when the process that started bwrap dies,
     # as #run and #spawn need; #exec turns it off.
     def build_argv(command : Array(String), policy : Policy, shell : Bool = false, *, die_with_parent : Bool = true) : Array(String)
@@ -104,6 +131,14 @@ module Cordon
       # ── Core mounts (needed by nearly all processes) ──────────────────
       argv.concat(["--proc", "/proc"])
       argv.concat(["--dev", "/dev"])
+
+      # ── GPU: the NVIDIA device nodes, which --dev leaves out ──────────
+      # --dev-bind, not --bind: only it allows device access.
+      if policy.allow_gpu?
+        Bwrap.gpu_device_nodes(@dev_dir).each do |name|
+          argv.concat(["--dev-bind", File.join(@dev_dir, name), "/dev/#{name}"])
+        end
+      end
 
       # ── System library paths ──────────────────────────────────────────
       # --ro-bind-try: skip silently if path absent on this distro.

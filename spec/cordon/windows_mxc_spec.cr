@@ -124,6 +124,13 @@ describe Cordon::Mxc do
       end
     end
 
+    it "raises PolicyError for allow_gpu" do
+      policy = Cordon::Policy.build { |p| p.allow_gpu = true }
+      expect_raises(Cordon::PolicyError, /allow_gpu/) do
+        Cordon::Mxc.new.build_config(["cmd.exe"], policy)
+      end
+    end
+
     it "quotes command elements into one Windows command line" do
       command = ["C:\\Program Files\\tool.exe", "two words", "plain"]
       config_for(command, base_policy)["process"]["commandLine"]

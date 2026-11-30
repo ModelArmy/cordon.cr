@@ -146,12 +146,17 @@ module Cordon
     # See Runner#run for *shell*'s contract; on Windows the script runs via
     # `cmd.exe /d /s /c`. Each call yields a fresh containerId, so concurrent
     # runs never share an identity. Raises PolicyError when *policy* sets
-    # tmpfs_paths, which MXC cannot express, and ArgumentError when *shell*
+    # tmpfs_paths, which MXC cannot express, or allow_gpu, whose MXC
+    # behaviour has not been verified, and ArgumentError when *shell*
     # is false and command[0] is a batch file (see #command_line).
     def build_config(command : Array(String), policy : Policy, shell : Bool = false) : String
       raise PolicyError.new(
         "tmpfs_paths is not supported on Windows: MXC has no in-memory mounts"
       ) unless policy.tmpfs_paths.empty?
+
+      raise PolicyError.new(
+        "allow_gpu is not supported on Windows: GPU access under MXC has not been verified"
+      ) if policy.allow_gpu?
 
       JSON.build("  ") do |json|
         json.object do
