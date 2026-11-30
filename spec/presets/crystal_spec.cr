@@ -2,8 +2,9 @@ require "../spec_helper"
 
 # Read-only grants for the host's Crystal install: its root, the stdlib
 # and library paths `crystal env` reports, and Homebrew where the compiler
-# comes from it: its `bin` entry is a symlink into the Cellar, and its
-# libraries and dynamic loader sit elsewhere under the prefix.
+# comes from it: its `bin` entry is a symlink into the Cellar, its libraries
+# sit elsewhere under the prefix, and a program it builds finds `libgc` only
+# through LD_LIBRARY_PATH.
 private def crystal_install_policy(crystal : String) : Cordon::Policy
   policy = Cordon::Policy.build do |p|
     p.read_only File.dirname(File.dirname(File.realpath(crystal)))
@@ -17,7 +18,10 @@ private def crystal_install_policy(crystal : String) : Cordon::Policy
   {% if flag?(:darwin) %}
     policy = policy.merge(Cordon::Preset::Brew.for_current_platform)
   {% elsif flag?(:linux) %}
-    policy = policy.merge(Cordon::Preset::Brew.for_current_platform) if crystal.starts_with?("/home/linuxbrew/")
+    if crystal.starts_with?("/home/linuxbrew/")
+      policy = policy.merge(Cordon::Preset::Brew.for_current_platform)
+      policy.env["LD_LIBRARY_PATH"] = "/home/linuxbrew/.linuxbrew/lib"
+    end
   {% end %}
   policy.merge(Cordon::Preset::System.for_current_platform)
 end

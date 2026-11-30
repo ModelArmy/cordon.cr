@@ -137,12 +137,12 @@ policy = my_policy.merge(Cordon::Preset::Cuda.for_root) # Linux: the CUDA toolki
 policy.allow_gpu = true
 ```
 
-| Platform | What `allow_gpu` grants | Status |
-|---|---|---|
-| Linux | `/dev/nvidia0…N`, `/dev/nvidiactl` and `/dev/nvidia-uvm`, whichever GPUs the host has | verified on aarch64; raises `PolicyError` when a node is missing |
-| macOS, Apple silicon | the `AGXDeviceUserClient` and `IOGPUDeviceUserClient` IOKit user clients | verified |
-| macOS, Intel | | raises `PolicyError` |
-| Windows | | raises `PolicyError` |
+Platform            |What `allow_gpu` grants                                                              |Status                                                          
+--------------------|-------------------------------------------------------------------------------------|----------------------------------------------------------------
+Linux               |`/dev/nvidia0…N`, `/dev/nvidiactl` and `/dev/nvidia-uvm`, whichever GPUs the host has|verified on aarch64; raises `PolicyError` when a node is missing
+macOS, Apple silicon|the `AGXDeviceUserClient` and `IOGPUDeviceUserClient` IOKit user clients             |verified                                                        
+macOS, Intel        |                                                                                     |raises `PolicyError`                                            
+Windows             |                                                                                     |raises `PolicyError`                                            
 
 It grants the device interface and nothing else. The libraries a CUDA program loads are yours to grant (`Preset::Cuda` covers the toolkit; `Preset::Brew` covers Homebrew's), and so are the environment variables that point to them. See [DEVELOPMENT.md](./DEVELOPMENT.md#gpu-access) for what was measured and what is not yet verified.
 
@@ -366,6 +366,8 @@ crystal = Cordon::Preset::Crystal.build(cache_dir: "/path/to/cache", temp_dir: m
 The shards cache defaults to a directory inside the temp directory, so `shards install` clones every dependency again on each run. Pass `shards_cache_dir:` to keep one of your own. `Cordon::Preset::Crystal.shared_shards_cache_dir` is the one your own `shards` uses; sharing it is riskier than sharing the compiler's, because the cache holds git mirrors in which `shards` runs `git`, so the sandbox could plant a git hook that runs outside it the next time you install a dependency.
 
 **Merge the preset last, and change its directories only through its arguments.** Setting `CRYSTAL_CACHE_DIR`, `TMPDIR` or `SHARDS_CACHE_PATH` in another policy's `env` moves the variable but not the grant: the preset's directory stays writable and the new one is not granted. On macOS the preset's `PATH` replaces yours on merge, so pass yours as `path_env:` if your policy sets one.
+
+**Linuxbrew.** A program built by Linuxbrew's `crystal` finds `libgc` only through `LD_LIBRARY_PATH`, which Cordon does not pass. Add `--add brew` and `--env LD_LIBRARY_PATH=/home/linuxbrew/.linuxbrew/lib` to run what the compiler built; the compiler itself needs neither. Crystal from the official tarball or package links `libgc` statically and needs nothing.
 
 Windows is not supported yet; `build` raises `UnsupportedPlatformError`.
 
