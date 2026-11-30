@@ -99,6 +99,7 @@ policy = Cordon::Policy.build do |p|
   p.read_write "/tmp/workspace"    # paths the process may read and write
   p.tmpfs "/tmp"                   # in-memory scratch space (Linux); RW grant (macOS)
   p.allow_network = false          # deny all network access
+  p.allow_gpu = false              # deny GPU access (see GPU access below)
   p.working_dir = "/tmp/workspace"
   p.env["APP_ENV"] = "sandbox"     # explicit env vars inside the sandbox
 end
@@ -126,6 +127,24 @@ policy = Cordon::Policy.from_json(File.read("policy.json"))
   "env":              { "APP_ENV": "sandbox" }
 }
 ```
+
+### GPU access
+
+`allow_gpu` lets the sandboxed command use the GPU: CUDA on Linux (NVIDIA), Metal on macOS (Apple silicon). It is off by default and never part of a preset, because it exposes the GPU driver's kernel interface to the command.
+
+```crystal
+policy = my_policy.merge(Cordon::Preset::Cuda.for_root) # Linux: the CUDA toolkit's libraries, read-only
+policy.allow_gpu = true
+```
+
+| Platform | What `allow_gpu` grants | Status |
+|---|---|---|
+| Linux | `/dev/nvidia0…N`, `/dev/nvidiactl` and `/dev/nvidia-uvm`, whichever GPUs the host has | verified on aarch64; raises `PolicyError` when a node is missing |
+| macOS, Apple silicon | the `AGXDeviceUserClient` and `IOGPUDeviceUserClient` IOKit user clients | verified |
+| macOS, Intel | | raises `PolicyError` |
+| Windows | | raises `PolicyError` |
+
+It grants the device interface and nothing else. The libraries a CUDA program loads are yours to grant (`Preset::Cuda` covers the toolkit; `Preset::Brew` covers Homebrew's), and so are the environment variables that point to them. See [DEVELOPMENT.md](./DEVELOPMENT.md#gpu-access) for what was measured and what is not yet verified.
 
 ### Running a command
 
@@ -193,7 +212,7 @@ merged = my_policy.merge(other_policy)
 
 Merge rules:
 - **Path arrays** (`read_only_paths`, `read_write_paths`, `tmpfs_paths`, `unset_env`): union, duplicates removed.
-- **`allow_network`**: `true` if either policy allows it.
+- **`allow_network`**, **`allow_gpu`**: `true` if either policy allows it.
 - **`new_session`**: `true` if either policy requires it.
 - **`working_dir`**: `other` wins if set, otherwise `self` is kept.
 - **`env`**: merged; `other` wins on key collision.
@@ -315,6 +334,15 @@ policy = my_policy.merge(Cordon::Preset::Python.for_venv("/path/to/project/.venv
 
 `for_venv` is read-only — it covers running a script against an already-resolved environment, not `pip install` / `uv add`. macOS system Python is excluded for the same reason as Ruby's.
 
+#### CUDA
+
+`Preset::Cuda` grants the CUDA toolkit read-only: the runtime, compiler and math libraries (`libcudart`, `libnvrtc`, cuBLAS) that a CUDA program loads from `/usr/local/cuda`. It grants the directory a symlinked root resolves to as well, and raises `PolicyError` when the toolkit is not installed. It grants no GPU access, so pair it with `allow_gpu`, and it sets no environment variables: a program that finds its libraries through `LD_LIBRARY_PATH` gets them from your `env`. Linux only; also available via the CLI as `--add cuda`.
+
+```crystal
+policy = my_policy.merge(Cordon::Preset::Cuda.for_root)             # /usr/local/cuda
+policy = my_policy.merge(Cordon::Preset::Cuda.for_root("/opt/cuda"))
+```
+
 #### Crystal
 
 `Preset::Crystal` lets the `crystal` compiler build, run and spec programs inside the sandbox. It grants the compiler a cache directory and a temp directory, and `shards` a cache directory, read-write, and points `CRYSTAL_CACHE_DIR`, `TMPDIR` and `SHARDS_CACHE_PATH` at them. On macOS it also grants the developer tools and sets `PATH` and `SDKROOT`, so the compiler reaches `cc`, `ld` and the SDK without `xcrun`; on Linux it grants the linker's paths outside the runner's baseline. It does not grant the compiler itself, `/bin/sh` (which runs the linker) or the network — merge `Preset::Brew`, `Preset::System` and anything `shards` needs yourself:
@@ -381,6 +409,10 @@ cordon run --add brew --add system --crystal-cache shared -- crystal spec
 cordon run --add brew --add system --crystal-cache ~/.cache/cordon/crystal \
   --shards-cache ~/.cache/cordon/shards --allow-network -- shards install
 
+# Use the GPU: CUDA on Linux (with the toolkit preset), Metal on macOS
+cordon run --add brew --add system --add cuda --gpu -- bin/train --device cuda
+cordon run --add brew --add system --gpu -- bin/train --device metal
+
 # Print the native invocation without executing
 cordon inspect --policy policy.json [--platform linux|macos]
 
@@ -397,7 +429,7 @@ cordon confirm
 cordon confirm --json
 ```
 
-Options apply in a fixed order: the policy file, then presets, then `--allow-network`/`--no-network` and `--env`/`--unset-env`. Because a preset's variables usually come with a grant for the path they name, `cordon` warns when `--env` or `--unset-env` overrides one: the grant stays, and the new value gets none.
+Options apply in a fixed order: the policy file, then presets, then `--allow-network`/`--no-network`, `--gpu`/`--no-gpu` and `--env`/`--unset-env`. Because a preset's variables usually come with a grant for the path they name, `cordon` warns when `--env` or `--unset-env` overrides one: the grant stays, and the new value gets none.
 
 ## Development
 
