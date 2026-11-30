@@ -347,6 +347,18 @@ The opt-in escape hatch for the exec-scoping restriction above. `Preset::System:
 
 One platform asymmetry worth knowing: `Bwrap::SYSTEM_RO_PATHS` (the always-on library paths, still granted unconditionally — see below) uses `--ro-bind-try`, which silently skips a path that doesn't exist on a given distro. `Policy#read_only`, and therefore `Preset::System::LINUX`, always compiles to a strict `--ro-bind`, which fails hard if the path is absent. `/bin` and `/usr/bin` are present — as real directories or as usrmerge symlinks to each other — on essentially every mainstream distro capable of running bwrap at all, so this is a theoretical rather than practical concern in normal use, but an unusual or minimal image lacking one of them would surface as a clear bwrap invocation error rather than a silent skip.
 
+### `Preset::SystemDev`
+
+The development counterpart of `Preset::System`: read-only access to what the operating system's own compiler needs besides its binaries. `Preset::System` grants `/bin` and `/usr/bin`, where `gcc` and `cc` live, but a compiler also runs helper programs, reads headers and, on macOS, an SDK, none of which `System` covers. Wired into the CLI as `--add system-dev`. It is separate from `Preset::Cuda` because compiling C needs it with or without a GPU, and because a future ROCm preset needs a host compiler too.
+
+**Linux** grants `/etc/alternatives` (how `cc` and `c++` resolve on Debian-family systems), `/usr/libexec/gcc` (`cc1plus`, `collect2`) and `/usr/include` (C and C++ headers), skipping any that do not exist, since a `read_only` path compiles to a strict `--ro-bind` that fails when the path is absent. `/usr/lib`, which holds GCC's runtime libraries and `crtbegin.o`, is already mounted by the runner. On the aarch64 host with GCC 15 that `nvcc` was probed on, `cc1plus` is `/usr/libexec/gcc/aarch64-linux-gnu/15/cc1plus`. Without a grant for it, `nvcc` fails with `cannot execute 'cc1plus'`. The probe granted `/usr/libexec` and `/usr/include` together and the build and run then passed; the preset grants the narrower `/usr/libexec/gcc`, which has not been run on its own. `/etc/alternatives` was not needed by `nvcc`, which calls `gcc` directly; it is granted because `Preset::Crystal` grants it for `cc`.
+
+**macOS** asks `xcode-select -p` and `xcrun --show-sdk-path`, outside the sandbox, on every call, as `Preset::Crystal` does, and raises `PolicyError` when the developer tools are not installed. It grants the bundle containing the active developer directory (`/Applications/Xcode.app` for `/Applications/Xcode.app/Contents/Developer`; the directory itself for the Command Line Tools), the SDK when it lies outside that, and `/Library/Preferences/com.apple.dt.Xcode.plist`. Granting only `Contents/Developer` fails: `dyld` cannot load `DVTSystemPrerequisites.framework` from `Contents/SharedFrameworks`, so the whole bundle is granted. With the bundle granted, `xcodebuild` then reported `You have not agreed to the Xcode license agreements` although the licence is accepted for the user; granting the plist removed the message. Verified with Xcode 27 on Apple silicon (macOS 27.2.1). Not verified: a machine with only the Command Line Tools, which may not need the plist.
+
+`Preset::Crystal` carries its own toolchain grants and does not use this preset. They differ: Crystal only links, so it needs no headers, and it sets `PATH` and `SDKROOT`, which this preset does not.
+
+Not included: the Metal toolchain (below), and any environment variable.
+
 ### Linux: the Bwrap runner
 
 `Cordon::Bwrap` translates a `Policy` into a `bwrap` flag list via `build_argv`. The key conceptual difference from the macOS approach: instead of evaluating path-based rules at access time, bwrap constructs a fresh **mount namespace** — a new view of the filesystem assembled entirely from explicit bind mounts. Anything not bound simply does not exist inside the sandbox.
@@ -548,6 +560,55 @@ With a device present, Metal prints `sandbox_extension_issue_file failed … Ope
 
 The macOS probes ran on Apple silicon, macOS 27.2.1 (26B131). `APPLE_SILICON` is a compile-time flag, so an x86_64 build running under Rosetta refuses too; build for arm64.
 
+### Compiling and caches
+
+A command under `allow_gpu` often has to compile: `nvcc` for CUDA, a shader compiler for Metal. Both write caches and temporary files that the sandbox refuses by default. Grants come from the policy file (`read_write_paths`, `tmpfs_paths`); the CLI has no flag for a writable path. Each cache is a place the sandboxed command writes and your unsandboxed programs may later read, so the rule is the one for Crystal's compiler cache: the caller names the directory, and a private one is the default.
+
+**Linux** (aarch64, CUDA 13.1, GCC 15, compute capability 12.1). `nvcc` building a generated program of 60 kernels, through `cordon run --add system --add system-dev --add cuda --gpu`:
+
+Step                                         |Result
+---------------------------------------------|----------------------------------------------------------------------------------------
+`nvcc --version`                             |runs
+compile, `/tmp` not granted                  |fails: `Could not open output file '/tmp/tmpxft_…'`
+compile, `/tmp` as `tmpfs_paths`             |compiles in 1.6 s
+compile, `TMPDIR` in a granted directory     |compiles in 1.6 s
+run the compiled binary                      |runs on the GPU
+compile with only `Preset::System`           |fails: `cannot execute 'cc1plus'`, which `Preset::SystemDev` grants
+
+`nvcc` writes its temporary files to `/tmp`, or to `TMPDIR`. A `tmpfs_paths` entry gives a private in-memory `/tmp` that disappears with the sandbox, which is why it is preferred to a directory; it must not hold the project, since it replaces the directory.
+
+The CUDA JIT cache (`~/.nv/ComputeCache` by default, 256 MiB, moved by `CUDA_CACHE_PATH`) holds the machine code the driver builds from PTX. A PTX-only build of the same program, run under the sandbox:
+
+Run                                          |Wall time
+---------------------------------------------|---------
+no cache granted                             |1.6 s
+`CUDA_CACHE_DISABLE=1`                       |1.6 s
+private cache, first run                     |1.6 s
+private cache, second run                    |0.4 s
+
+The private cache held 2 files, 3.0 MB. For the CUDA training program (a Crystal binary), the steady state was identical in all three runs (305 ms per step, about 53.7k tokens per second); start-up differed, estimated from the steps reached before each timeout at about 1 s with a warm cache, 3.6 s with it disabled and 3.5 s under the sandbox without one. So an unsandboxed warm cache saves a few seconds per start, and a sandbox with no cache pays them every time, without failing. To keep the saving, grant a directory and point `CUDA_CACHE_PATH` at it; it must exist. Pointing it at `~/.nv/ComputeCache` shares the cache with your unsandboxed programs, which is a write channel into them: no integrity check on the cache is documented, so it is the caller's choice to make. Profilers such as Nsight Compute need performance-counter access, a host driver setting that a sandbox cannot grant.
+
+**macOS** (Apple silicon, macOS 27.2.1, Xcode 27, Metal toolchain 27.2).
+
+*Shaders compiled at run time* (`makeLibrary(source:)`, then a compute dispatch) work under `--add system --gpu` with no further grant, whether the program was built outside the sandbox or inside it. Metal's shader cache is `$(getconf DARWIN_USER_CACHE_DIR)com.apple.metal` for a command-line tool, shared with every unsandboxed Metal tool you run. With `com.apple.metal`, `com.apple.metalfe` and `com.apple.gpuarchiver` moved aside, the sandboxed run created none of them and still ran; the existing ones held almost nothing and dated from May. Cordon therefore leaves the cache unwritable. A caller who wants it names the directory in `read_write_paths`, which exists only after Metal has created it once. The `sandbox_extension_issue_file failed` messages in the previous section are the same refusal.
+
+*Compiling with Xcode's tools.* Granting `Preset::SystemDev` and the Metal toolchain root, and calling the tools by full path:
+
+Step                                                      |Result
+----------------------------------------------------------|----------------------------------------------------------------------------------------------
+`swiftc` through the `xcrun` shim, no cache flag          |fails writing `…/C/clang/ModuleCache` in the per-user cache directory
+the same with `-module-cache-path` in a granted directory |builds; `xcrun` warns it cannot write its own cache under `/var/folders/…/T`
+`swiftc` by full path, `-sdk` given                        |builds, and the program runs on the GPU
+`xcrun metal`                                             |fails: `missing Metal Toolchain`, though it finds it outside the sandbox
+`metal` by full path, `CLANG_MODULE_CACHE_PATH`           |fails writing the module cache: the variable is ignored
+`metal` by full path, `-fmodules-cache-path`              |compiles `.metal` to `.metallib`
+
+The compilers default to the per-user cache and temp directories, which is the same place as Metal's shader cache, so each needs its cache redirected by a flag. `xcrun` ignores `TMPDIR` and keeps trying `…/T`; its warning is harmless. The Metal toolchain is a downloaded asset, mounted at `/private/var/run/com.apple.security.cryptexd/mnt/com.apple.MobileAsset.MetalToolchain-<version>.<suffix>/Metal.xctoolchain`, and the path changes with the asset, so no static preset can name it. Find it outside the sandbox with `xcrun -find metal` and grant the `Metal.xctoolchain` directory that holds `usr/bin/metal`, in a policy file generated for the run. The toolchain root was granted throughout and has not been tried without.
+
+In these probes the deny log (`log show` with `eventMessage contains "deny"`) returned nothing, although `dyld` reported `file system sandbox blocked open()`. The tools' own error messages named every path that had to be granted.
+
+Not verified: a Mac with only the Command Line Tools, Intel Macs, offline compiles with other tools (`xcodebuild`, `swift build`), and a Linux GPU other than NVIDIA.
+
 ### Platform selection
 
 `Cordon.platform_runners` uses Crystal compile-time flags to return the appropriate runner list:
@@ -604,7 +665,7 @@ The CLI is split across two files: `Cordon::CLI` (the module — routing, argume
 
 `--env KEY=VALUE` and `--unset-env KEY`, on `run` and `inspect`, do the same for the environment, after presets are merged. Both repeat, and `CLI.apply_env_flags` applies them in command-line order: `--env` sets the name and lifts it from `unset_env`, `--unset-env` removes it from `env` and adds it to `unset_env`, so the last flag for a name wins. They exist because a policy file is data and never expands `$NAME`: a value built from the caller's environment, such as a `PATH` with a directory prepended, is written on the command line, where the shell expands it.
 
-**Presets on the CLI.** `--add PRESET` merges a named static preset (`brew`, `system` or `cuda`) into the loaded policy. `KNOWN_PRESETS` is the single source of truth for valid names — both the unknown-preset error message and (eventually) any `--help` listing should derive from it rather than hardcoding the list, so it can't drift out of sync as presets are added. `resolve_preset` maps a name to a per-platform `Policy?` via a small private method per preset (e.g. `preset_brew`) rather than a shared macro — different presets support different sets of platforms (Ruby's system layout is Linux-only, for instance), so a one-size-fits-all platform-dispatch macro doesn't generalise. A `nil` result is platform-unsupported, distinct from an unrecognised name, and the CLI reports the two cases differently.
+**Presets on the CLI.** `--add PRESET` merges a named static preset (`brew`, `system`, `system-dev` or `cuda`) into the loaded policy. `KNOWN_PRESETS` is the single source of truth for valid names — both the unknown-preset error message and (eventually) any `--help` listing should derive from it rather than hardcoding the list, so it can't drift out of sync as presets are added. `resolve_preset` maps a name to a per-platform `Policy?` via a small private method per preset (e.g. `preset_brew`) rather than a shared macro — different presets support different sets of platforms (Ruby's system layout is Linux-only, for instance), so a one-size-fits-all platform-dispatch macro doesn't generalise. A `nil` result is platform-unsupported, distinct from an unrecognised name, and the CLI reports the two cases differently.
 
 **Builder-style presets on the CLI.** Presets that need a runtime path (see `for_executable` above) get their own flag rather than going through `--add`. `--ruby PATH` on `run` and `inspect` merges `Preset::Ruby.for_executable(path)` into the policy, e.g. `cordon run --ruby $(which ruby) -- ruby script.rb`. `--python PATH` does the same for `Preset::Python.for_executable`. `--ruby-gem-env` goes with `--ruby`: it reads `GEM_HOME` and `GEM_PATH` from the CLI's own environment and passes them to `for_executable`, and is an error without `--ruby`. It is a separate flag because a preset that reads the caller's environment and widens the grant to match is surprising when automatic; a caller who wants it sets the variables in their shell, as chruby does, and names the flag. It warns when neither variable is set, since it would otherwise do nothing silently. `--python-venv PATH` covers Python's second axis of variance — a virtualenv directory rather than an interpreter binary — and merges `Preset::Python.for_venv(path)`, which resolves the venv's base interpreter via its `pyvenv.cfg` and grants access to both. This keeps `--add` reserved for presets with no required argument.
 

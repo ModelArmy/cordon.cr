@@ -539,16 +539,17 @@ module Cordon
     end
 
     # All available preset names, used for --add validation and error messages.
-    KNOWN_PRESETS = %w[brew system cuda]
+    KNOWN_PRESETS = %w[brew system system-dev cuda]
 
     # Maps a preset name to the appropriate Policy for the current platform.
     # Returns nil for unknown preset names; returns nil (with a warning) for
     # presets not supported on the current platform.
     private def self.resolve_preset(name : String) : Policy?
       case name
-      when "brew"   then preset_brew
-      when "system" then preset_system
-      when "cuda"   then preset_cuda
+      when "brew"       then preset_brew
+      when "system"     then preset_system
+      when "system-dev" then preset_system_dev
+      when "cuda"       then preset_cuda
       end
     end
 
@@ -671,6 +672,12 @@ module Cordon
       nil
     end
 
+    private def self.preset_system_dev : Policy?
+      Preset::SystemDev.for_current_platform
+    rescue UnsupportedPlatformError
+      nil
+    end
+
     private def self.load_policy(path : String?) : Policy?
       if path
         unless File.exists?(path)
@@ -726,6 +733,7 @@ module Cordon
           cordon run --python $(which python3) -- python3 script.py
           cordon run --add brew --add system --add cuda --gpu -- bin/train --device cuda
           cordon run --add brew --add system --gpu -- bin/train --device metal
+          cordon run --policy policy.json --add system --add system-dev -- cc -o hello hello.c
           cordon run --python-venv .venv -- python3 script.py
           cordon run --add brew --add system --crystal-cache ~/.cache/cordon/crystal -- crystal spec
           cordon run --add brew --add system --crystal-cache shared -- crystal spec

@@ -110,6 +110,12 @@ describe Cordon::CLI do
       result.should eq(1)
     end
 
+    {% if flag?(:linux) || flag?(:darwin) %}
+      it "accepts system-dev as a preset name" do
+        Cordon::CLI.run(["inspect", "--platform", "linux", "--add", "system-dev"]).should eq(0)
+      end
+    {% end %}
+
     it "returns 1 for --env without '='" do
       Cordon::CLI.run(["run", "--env", "NOVALUE", "--", "echo", "hi"]).should eq(1)
     end

@@ -146,6 +146,25 @@ Windows             |                                                           
 
 It grants the device interface and nothing else. The libraries a CUDA program loads are yours to grant (`Preset::Cuda` covers the toolkit; `Preset::Brew` covers Homebrew's), and so are the environment variables that point to them. See [DEVELOPMENT.md](./DEVELOPMENT.md#gpu-access) for what was measured and what is not yet verified.
 
+Compiling GPU code works too. On Linux, `nvcc` needs the host compiler's helpers and headers (`--add system-dev`) and somewhere to write temporary files, which a `tmpfs_paths` entry for `/tmp` provides, and a private directory for the JIT cache saves recompiling PTX on every start:
+
+```json
+{
+  "read_write_paths": ["/home/me/project"],
+  "tmpfs_paths": ["/tmp"],
+  "working_dir": "/home/me/project"
+}
+```
+
+```sh
+mkdir -p /home/me/project/.cuda-cache
+cordon run --policy policy.json --add system --add system-dev --add cuda --gpu \
+  --env PATH=/usr/local/cuda/bin:/usr/bin:/bin --env CUDA_CACHE_PATH=/home/me/project/.cuda-cache \
+  -- nvcc -o k k.cu
+```
+
+The project directory must not itself be under `/tmp`, which this policy replaces with an empty tmpfs. Grants come from the policy file only; the CLI has no flag for a writable path. On macOS, shaders compiled at run time work with `--gpu` alone; DEVELOPMENT.md has the recipe for compiling with Xcode's tools. The caches are covered in [DEVELOPMENT.md](./DEVELOPMENT.md#compiling-and-caches).
+
 ### Running a command
 
 ```crystal
@@ -276,6 +295,24 @@ policy = my_policy.merge(Cordon::Preset::System::MACOS)   # or ::LINUX, ::WINDOW
 On Windows, `C:\Windows` (with `cmd.exe` and `powershell.exe`) is usable without a grant; `Preset::System::WINDOWS` instead grants `%ProgramFiles%\WindowsPowerShell\Modules`, without which no PowerShell cmdlet autoloads.
 
 Scoped to `/bin` and `/usr/bin` only — `/usr/sbin` and `/sbin` (system administration tools) are excluded, since a sandboxed process has no ordinary reason to reach them. Add them to your own policy with `read_only` if you specifically need something there. Also available via the CLI as `--add system`.
+
+#### System dev
+
+Grants read-only access to the operating system's own C and C++ build tools, so a compiler run inside the sandbox finds its helper programs, headers and SDK. It is the development counterpart of `System`, which grants the compilers' binaries themselves: merge both to compile.
+
+Platform|What it grants, read-only
+--------|--------------------------
+Linux   |`/etc/alternatives`, `/usr/libexec/gcc` and `/usr/include`, those that exist on this distribution
+macOS   |the active developer directory's bundle (`Xcode.app`, or the Command Line Tools directory), the SDK when it lies outside it, and Xcode's licence record
+Windows |not supported
+
+```crystal
+policy = my_policy
+  .merge(Cordon::Preset::System.for_current_platform)
+  .merge(Cordon::Preset::SystemDev.for_current_platform)
+```
+
+It grants no write access and sets no environment variables. A compiler whose cache defaults to your per-user cache directory needs it pointed at a directory your policy makes writable, on its command line: `swiftc -module-cache-path DIR`, `metal -fmodules-cache-path DIR`. On macOS, call the compilers by full path (`xcrun -find swiftc`): the `xcrun` shims do not find the Metal toolchain from inside the sandbox. The Metal toolchain, a separate download, is not part of this preset. Also available via the CLI as `--add system-dev`; see [DEVELOPMENT.md](./DEVELOPMENT.md#compiling-and-caches) for what was verified.
 
 #### Ruby
 
@@ -414,6 +451,7 @@ cordon run --add brew --add system --crystal-cache ~/.cache/cordon/crystal \
 # Use the GPU: CUDA on Linux (with the toolkit preset), Metal on macOS
 cordon run --add brew --add system --add cuda --gpu -- bin/train --device cuda
 cordon run --add brew --add system --gpu -- bin/train --device metal
+cordon run --policy policy.json --add system --add system-dev -- cc -o hello hello.c
 
 # Print the native invocation without executing
 cordon inspect --policy policy.json [--platform linux|macos]
