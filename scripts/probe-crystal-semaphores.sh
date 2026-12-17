@@ -6,8 +6,8 @@
 # Usage: scripts/probe-crystal-semaphores.sh CORDON_BINARY
 #
 # Verdicts, and exit codes:
-#   stalls  0  Unchanged: #17685 is open and the rule is needed.
-#   errors  1  #17685 looks fixed; the rule is still needed.
+#   stalls  0  Without the rule the program hangs (#17685 unfixed); the rule is needed.
+#   errors  0  Without the rule the program reports an error (#17685 fixed); the rule is needed.
 #   runs    1  Crystal no longer needs the rule; plan its removal.
 #   (none)  2  The probe itself failed, e.g. the control run did not succeed.
 #
@@ -64,7 +64,7 @@ case $status in
     exit 1
     ;;
   *)
-    summary "errors (exit $status): crystal-lang/crystal#17685 looks fixed; the semaphore rule is still needed. stderr: $(head -c 300 "$dir/err")"
-    exit 1
+    summary "errors (exit $status): without the semaphore rule the program reports an error instead of hanging (crystal-lang/crystal#17685 is fixed); the rule is still needed. stderr: $(head -c 300 "$dir/err")"
+    exit 0
     ;;
 esac

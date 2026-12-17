@@ -421,7 +421,7 @@ Apple's `curl` validates certificates through SecureTransport and the keychain (
 
 **Crystal's thread semaphores.** From Crystal 1.22, every thread of a Crystal program on macOS creates a named POSIX semaphore, `/CRYSTAL/<thread id>`, with `O_CREAT | O_EXCL`, and unlinks it at once; macOS has no unnamed semaphores, which Crystal uses on Linux. The main thread does this at startup, so a Crystal 1.22 program denied it never reaches `main`. Crystal's runtime then spins at full CPU instead of reporting the error ([crystal-lang/crystal#17685](https://github.com/crystal-lang/crystal/issues/17685)), and Seatbelt logs nothing. The `BASELINE` therefore grants `ipc-posix-sem-create` and `ipc-posix-sem-unlink` for names under `/CRYSTAL/`, and nothing more. Seatbelt treats `sem_open` with `O_CREAT | O_EXCL` as a create, so opening an existing semaphore (`ipc-posix-sem-open`) stays denied, and a sandboxed process cannot post to or wait on another program's semaphores.
 
-This is a language-specific rule in an otherwise language-neutral baseline, deliberately. `Cordon.relaunch` runs the caller's own Crystal binary in the sandbox, so every Cordon user on macOS needs it, and a `Policy` has no field for IPC rules that a preset could carry. The rule stays for as long as Cordon supports programs built with Crystal 1.22 or later: a fix for #17685 turns the hang into an error, not into a program that runs. `spec/cordon/macos_sandbox_exec_spec.cr` builds and runs a small Crystal program under `SandboxExec`; it can only catch a regression when the spec itself is built with Crystal 1.22 or later. The weekly `Canary` workflow (`.github/workflows/canary.yml`) runs `scripts/probe-crystal-semaphores.sh` against Crystal's latest release and nightly, and fails when a Crystal program without the rule stops hanging, whether because #17685 is fixed or because Crystal no longer uses named semaphores. Once a release with the fix is confirmed, make the probe's `errors` verdict the expected one (exit 0), so that only `runs` is news; the rule itself stays, as above. GitHub sends a scheduled workflow's failure notifications to whoever last edited its `cron` line, and disables the schedule after 60 days without repository activity.
+This is a language-specific rule in an otherwise language-neutral baseline, deliberately. `Cordon.relaunch` runs the caller's own Crystal binary in the sandbox, so every Cordon user on macOS needs it, and a `Policy` has no field for IPC rules that a preset could carry. The rule stays for as long as Cordon supports programs built with Crystal 1.22 or later: a fix for #17685 turns the hang into an error, not into a program that runs. `spec/cordon/macos_sandbox_exec_spec.cr` builds and runs a small Crystal program under `SandboxExec`; it can only catch a regression when the spec itself is built with Crystal 1.22 or later. The weekly `Canary` workflow (`.github/workflows/canary.yml`) runs `scripts/probe-crystal-semaphores.sh` against Crystal's latest release and nightly, and fails only when a Crystal program without the rule runs, because Crystal no longer uses named semaphores. A program that hangs (`stalls`) or reports `sem_open: Operation not permitted` (`errors`) passes, since both mean the rule is needed. Crystal 1.22.3 is the first release the canary saw report the error: #17685 is fixed there, and the rule stays, as above. GitHub sends a scheduled workflow's failure notifications to whoever last edited its `cron` line, and disables the schedule after 60 days without repository activity.
 
 **IPC rules name objects with `ipc-posix-name`.** In SBPL, `literal` and `subpath` match file paths only, so an IPC rule written with them never applies, and nothing reports it. `BASELINE`'s notification-center rule, `(allow ipc-posix-shm-read-data (ipc-posix-name "apple.shm.notification_center"))`, is the example: written with `literal`, it left a dozen denials per run in the log. Test an IPC rule against the deny log before trusting it.
 
@@ -566,25 +566,25 @@ A command under `allow_gpu` often has to compile: `nvcc` for CUDA, a shader comp
 
 **Linux** (aarch64, CUDA 13.1, GCC 15, compute capability 12.1). `nvcc` building a generated program of 60 kernels, through `cordon run --add system --add system-dev --add cuda --gpu`:
 
-Step                                         |Result
----------------------------------------------|----------------------------------------------------------------------------------------
-`nvcc --version`                             |runs
-compile, `/tmp` not granted                  |fails: `Could not open output file '/tmp/tmpxft_…'`
-compile, `/tmp` as `tmpfs_paths`             |compiles in 1.6 s
-compile, `TMPDIR` in a granted directory     |compiles in 1.6 s
-run the compiled binary                      |runs on the GPU
-compile with only `Preset::System`           |fails: `cannot execute 'cc1plus'`, which `Preset::SystemDev` grants
+Step                                    |Result                                                             
+----------------------------------------|-------------------------------------------------------------------
+`nvcc --version`                        |runs                                                               
+compile, `/tmp` not granted             |fails: `Could not open output file '/tmp/tmpxft_…'`                
+compile, `/tmp` as `tmpfs_paths`        |compiles in 1.6 s                                                  
+compile, `TMPDIR` in a granted directory|compiles in 1.6 s                                                  
+run the compiled binary                 |runs on the GPU                                                    
+compile with only `Preset::System`      |fails: `cannot execute 'cc1plus'`, which `Preset::SystemDev` grants
 
 `nvcc` writes its temporary files to `/tmp`, or to `TMPDIR`. A `tmpfs_paths` entry gives a private in-memory `/tmp` that disappears with the sandbox, which is why it is preferred to a directory; it must not hold the project, since it replaces the directory.
 
 The CUDA JIT cache (`~/.nv/ComputeCache` by default, 256 MiB, moved by `CUDA_CACHE_PATH`) holds the machine code the driver builds from PTX. A PTX-only build of the same program, run under the sandbox:
 
-Run                                          |Wall time
----------------------------------------------|---------
-no cache granted                             |1.6 s
-`CUDA_CACHE_DISABLE=1`                       |1.6 s
-private cache, first run                     |1.6 s
-private cache, second run                    |0.4 s
+Run                      |Wall time
+-------------------------|---------
+no cache granted         |1.6 s    
+`CUDA_CACHE_DISABLE=1`   |1.6 s    
+private cache, first run |1.6 s    
+private cache, second run|0.4 s    
 
 The private cache held 2 files, 3.0 MB. For the CUDA training program (a Crystal binary), the steady state was identical in all three runs (305 ms per step, about 53.7k tokens per second); start-up differed, estimated from the steps reached before each timeout at about 1 s with a warm cache, 3.6 s with it disabled and 3.5 s under the sandbox without one. So an unsandboxed warm cache saves a few seconds per start, and a sandbox with no cache pays them every time, without failing. To keep the saving, grant a directory and point `CUDA_CACHE_PATH` at it; it must exist. Pointing it at `~/.nv/ComputeCache` shares the cache with your unsandboxed programs, which is a write channel into them: no integrity check on the cache is documented, so it is the caller's choice to make. Profilers such as Nsight Compute need performance-counter access, a host driver setting that a sandbox cannot grant.
 
@@ -594,14 +594,14 @@ The private cache held 2 files, 3.0 MB. For the CUDA training program (a Crystal
 
 *Compiling with Xcode's tools.* Granting `Preset::SystemDev` and the Metal toolchain root, and calling the tools by full path:
 
-Step                                                      |Result
-----------------------------------------------------------|----------------------------------------------------------------------------------------------
-`swiftc` through the `xcrun` shim, no cache flag          |fails writing `…/C/clang/ModuleCache` in the per-user cache directory
-the same with `-module-cache-path` in a granted directory |builds; `xcrun` warns it cannot write its own cache under `/var/folders/…/T`
-`swiftc` by full path, `-sdk` given                        |builds, and the program runs on the GPU
-`xcrun metal`                                             |fails: `missing Metal Toolchain`, though it finds it outside the sandbox
-`metal` by full path, `CLANG_MODULE_CACHE_PATH`           |fails writing the module cache: the variable is ignored
-`metal` by full path, `-fmodules-cache-path`              |compiles `.metal` to `.metallib`
+Step                                                     |Result                                                                      
+---------------------------------------------------------|----------------------------------------------------------------------------
+`swiftc` through the `xcrun` shim, no cache flag         |fails writing `…/C/clang/ModuleCache` in the per-user cache directory       
+the same with `-module-cache-path` in a granted directory|builds; `xcrun` warns it cannot write its own cache under `/var/folders/…/T`
+`swiftc` by full path, `-sdk` given                      |builds, and the program runs on the GPU                                     
+`xcrun metal`                                            |fails: `missing Metal Toolchain`, though it finds it outside the sandbox    
+`metal` by full path, `CLANG_MODULE_CACHE_PATH`          |fails writing the module cache: the variable is ignored                     
+`metal` by full path, `-fmodules-cache-path`             |compiles `.metal` to `.metallib`                                            
 
 The compilers default to the per-user cache and temp directories, which is the same place as Metal's shader cache, so each needs its cache redirected by a flag. `xcrun` ignores `TMPDIR` and keeps trying `…/T`; its warning is harmless. The Metal toolchain is a downloaded asset, mounted at `/private/var/run/com.apple.security.cryptexd/mnt/com.apple.MobileAsset.MetalToolchain-<version>.<suffix>/Metal.xctoolchain`, and the path changes with the asset, so no static preset can name it. Find it outside the sandbox with `xcrun -find metal` and grant the `Metal.xctoolchain` directory that holds `usr/bin/metal`, in a policy file generated for the run. The toolchain root was granted throughout and has not been tried without.
 
