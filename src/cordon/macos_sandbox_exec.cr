@@ -49,8 +49,9 @@ module Cordon
     # Passed through from the parent environment; everything else is
     # dropped. Add to policy.env for more. Bwrap's set plus PWD: getcwd(3)
     # fails with EPERM when the working directory isn't granted, and
-    # Crystal programs, which look up the working directory at start-up,
-    # then die before main unless PWD lets them skip getcwd.
+    # Crystal programs built before 1.22.3, which look up the working
+    # directory at start-up, then die before main unless PWD lets them
+    # skip getcwd.
     DEFAULT_ENV_PASSTHROUGH = %w[PATH TERM LANG LC_ALL LANGUAGE TZ PWD]
 
     # IOKit user clients allow_gpu opens: the generic GPU entry point and the
