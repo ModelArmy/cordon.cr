@@ -1,5 +1,6 @@
 require "./cordon/error"
 require "./cordon/result"
+require "./cordon/cancellation"
 require "./cordon/policy"
 require "./cordon/confirm"
 require "./cordon/spawned_process"
@@ -64,11 +65,13 @@ module Cordon
   # Runs *command* inside a sandbox governed by *policy*.
   # Uses the platform-appropriate runner (see platform_runners).
   #
-  # See Runner#run for *shell*'s contract. Not available on the relaunch
-  # path (see #relaunch) — relaunch stays focused on re-exec'ing the
-  # current process image, not running scripts.
-  def self.run(command : Array(String), policy : Policy, shell : Bool = false) : Result
-    runner.run(command, policy, shell: shell)
+  # See Runner#run for *shell*'s contract, and for how *timeout* and
+  # *cancel* end a command that doesn't finish. Not available on the
+  # relaunch path (see #relaunch) — relaunch stays focused on re-exec'ing
+  # the current process image, not running scripts.
+  def self.run(command : Array(String), policy : Policy, shell : Bool = false, *,
+               timeout : Time::Span? = nil, cancel : Cancellation? = nil) : Result
+    runner.run(command, policy, shell: shell, timeout: timeout, cancel: cancel)
   end
 
   # Starts *command* inside a sandbox governed by *policy*, yields the

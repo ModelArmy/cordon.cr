@@ -180,6 +180,23 @@ end
 
 `Cordon.run` selects the appropriate runner for the current platform automatically. Exit codes follow Unix conventions; signal exits are mapped to `128 + signal_number`.
 
+### Stopping a command that doesn't finish
+
+`Cordon.run` waits for the command to exit, however long that takes. Give it a *timeout*, a `Cordon::Cancellation` token to cancel from elsewhere, or both, and it kills the command and returns what the command had written so far:
+
+```crystal
+token = Cordon::Cancellation.new
+Process.on_terminate { token.cancel } # your application's own interrupt
+
+result = Cordon.run(["make", "test"], policy, timeout: 10.minutes, cancel: token)
+
+if result.timed_out? || result.cancelled?
+  puts result.stdout # whatever the command wrote before it was killed
+end
+```
+
+A killed command has no grace period, and its `exit_code` is the signal's (137 on Unix). A token stays cancelled for good, may be shared by several runs, and is safe to cancel from any fiber; a run given a cancelled token starts nothing, and returns exit code 130. On macOS, processes the command started outlive it; if they keep the command's output open, `run` stops waiting for the output 2 seconds after the kill and `result.descendants_remain?` is true. Linux and Windows end the whole tree.
+
 ### Talking to a running command
 
 `Cordon.run` waits for the command to exit. For a command that talks to its caller while it runs, such as a language server or a worker driven over stdin and stdout, `Cordon.spawn` yields the running process instead:
@@ -417,6 +434,10 @@ The CLI supports the following subcommands:
 ```sh
 # Run a command inside a sandbox
 cordon run --policy policy.json -- command [args...]
+
+# Kill the command after 30 seconds (exit code 124); an interrupt (Ctrl-C)
+# kills it too (exit code 130). Either way its output so far is printed
+cordon run --policy policy.json --timeout 30 -- ./flaky-test
 
 # Run a brew-installed command
 cordon run --policy policy.json --add brew -- brew list

@@ -15,4 +15,10 @@
 # shard.yml's `main:` target points here, not at cordon_cli.cr.
 require "./cordon_cli"
 
-exit Cordon::CLI.run(ARGV)
+# An interrupt or termination request ends a running command, then prints
+# what it wrote. Only `run` has a command to end; the other subcommands keep
+# the default, which stops the program at once.
+interrupt = Cordon::Cancellation.new
+Process.on_terminate { interrupt.cancel } if ARGV.first? == "run"
+
+exit Cordon::CLI.run(ARGV, interrupt)
