@@ -44,6 +44,11 @@ private def quick_command : Array(String)
   {% end %}
 end
 
+# Returns *result* with its output, for a failure message.
+private def describe_result(result : Cordon::Result) : String
+  "#{result}\nstdout: #{result.stdout}\nstderr: #{result.stderr}"
+end
+
 # Runs *runner*'s command and returns its result with the time it took.
 private def timed_run(runner : Cordon::Runner, **options) : {Cordon::Result, Time::Span}
   result = nil
@@ -187,32 +192,33 @@ describe Cordon::Runner do
 end
 
 describe "Cordon.run with a timeout in the platform sandbox" do
+  pending_reason = "no sandbox runner is available on this host"
+
   it "kills a command that outlives it" do
-    pending!("no sandbox runner is available on this host") unless Cordon.platform_runners.any?(&.available?)
+    pending!(pending_reason) unless Cordon.platform_runners.any?(&.available?)
 
     policy = Cordon::Preset::System.for_current_platform
-    command = {% if flag?(:win32) %} ["ping.exe", "-n", "60", "127.0.0.1"] {% else %} ["sleep", "60"] {% end %}
     result = nil
-    elapsed = Time.measure { result = Cordon.run(command, policy, timeout: 2.seconds) }
+    elapsed = Time.measure { result = Cordon.run(sandboxed_wait_command, policy, timeout: 2.seconds) }
+    result = result.not_nil!
 
-    result.not_nil!.timed_out?.should be_true
-    result.not_nil!.descendants_remain?.should be_false
+    result.timed_out?.should be_true, describe_result(result)
+    result.descendants_remain?.should be_false, describe_result(result)
     elapsed.should be < 30.seconds
   end
 
   it "stops when the token is cancelled" do
-    pending!("no sandbox runner is available on this host") unless Cordon.platform_runners.any?(&.available?)
+    pending!(pending_reason) unless Cordon.platform_runners.any?(&.available?)
 
     policy = Cordon::Preset::System.for_current_platform
-    command = {% if flag?(:win32) %} ["ping.exe", "-n", "60", "127.0.0.1"] {% else %} ["sleep", "60"] {% end %}
     token = Cordon::Cancellation.new
     spawn do
       sleep 1.second
       token.cancel
     end
 
-    result = Cordon.run(command, policy, cancel: token)
+    result = Cordon.run(sandboxed_wait_command, policy, cancel: token)
 
-    result.cancelled?.should be_true
+    result.cancelled?.should be_true, describe_result(result)
   end
 end

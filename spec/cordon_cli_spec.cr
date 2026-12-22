@@ -124,17 +124,14 @@ describe Cordon::CLI do
         sleep 1.second
         token.cancel
       end
-      command = {% if flag?(:win32) %} ["ping.exe", "-n", "60", "127.0.0.1"] {% else %} ["sleep", "60"] {% end %}
 
-      Cordon::CLI.run(["run", "--add", "system", "--"] + command, token).should eq(130)
+      Cordon::CLI.run(["run", "--add", "system", "--"] + sandboxed_wait_command, token).should eq(130)
     end
 
     it "kills a command after --timeout and exits 124" do
       pending!("no sandbox runner is available on this host") unless Cordon.platform_runners.any?(&.available?)
 
-      command = {% if flag?(:win32) %} ["ping.exe", "-n", "60", "127.0.0.1"] {% else %} ["sleep", "60"] {% end %}
-
-      Cordon::CLI.run(["run", "--add", "system", "--timeout", "1.5", "--"] + command).should eq(124)
+      Cordon::CLI.run(["run", "--add", "system", "--timeout", "1.5", "--"] + sandboxed_wait_command).should eq(124)
     end
 
     {% if flag?(:linux) || flag?(:darwin) %}
