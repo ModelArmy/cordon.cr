@@ -3,6 +3,7 @@ require "./cordon/result"
 require "./cordon/cancellation"
 require "./cordon/policy"
 require "./cordon/confirm"
+require "./cordon/process_group"
 require "./cordon/spawned_process"
 require "./cordon/runner"
 require "./cordon/linux_bwrap"
@@ -76,8 +77,9 @@ module Cordon
 
   # Starts *command* inside a sandbox governed by *policy*, yields the
   # running process and returns the block's value. When the block ends, the
-  # process is killed if still running and waited for. Uses the
-  # platform-appropriate runner; see Runner#spawn for the full contract.
+  # process is killed if still running and waited for; *kill_descendants*
+  # extends that to the processes it started. Uses the platform-appropriate
+  # runner; see Runner#spawn for the full contract.
   #
   #   report = Cordon.spawn([exe, "--worker"], policy, input: :pipe, output: :pipe, error: :pipe) do |process|
   #     Supervisor.new(process).run
@@ -85,8 +87,10 @@ module Cordon
   def self.spawn(command : Array(String), policy : Policy, *, shell : Bool = false,
                  input : Process::Stdio = Process::Redirect::Close,
                  output : Process::Stdio = Process::Redirect::Close,
-                 error : Process::Stdio = Process::Redirect::Close, & : SpawnedProcess -> T) : T forall T
-    runner.spawn(command, policy, shell: shell, input: input, output: output, error: error) { |process| yield process }
+                 error : Process::Stdio = Process::Redirect::Close,
+                 kill_descendants : Bool = false, & : SpawnedProcess -> T) : T forall T
+    runner.spawn(command, policy, shell: shell, input: input, output: output, error: error,
+      kill_descendants: kill_descendants) { |process| yield process }
   end
 
   # Confirms that the platform-appropriate runner not only exists but

@@ -5,7 +5,12 @@ require "../spec_helper"
 private class LocalRunner < Cordon::Runner
   getter files = [] of String
 
-  def initialize(@argv : Array(String))
+  def initialize(@argv : Array(String), @leaves_descendants : Bool = false)
+  end
+
+  # True makes *kill_descendants* use a process group, as SandboxExec does.
+  protected def leaves_descendants? : Bool
+    @leaves_descendants
   end
 
   def available? : Bool
@@ -125,8 +130,73 @@ describe Cordon::Runner do
   end
 end
 
+{% unless flag?(:win32) %}
+  # Prints "ready" once its background child, which holds stdout, has started.
+  private PARENT_OF_ONE = ["/bin/sh", "-c", "sleep 60 & echo ready; wait"]
+
+  describe "Cordon::Runner#spawn with kill_descendants" do
+    policy = Cordon::Policy.new
+
+    it "ends the whole group when the yielded process is killed" do
+      runner = LocalRunner.new(PARENT_OF_ONE, true)
+      text = runner.spawn([] of String, policy, output: :pipe, kill_descendants: true) do |process|
+        process.output.gets.should eq("ready")
+        process.terminate(graceful: false)
+        read_to_end_within(process.output, 5.seconds)
+      end
+
+      text.should_not be_nil, "the command's child outlived the kill"
+    end
+
+    it "asks the whole group to terminate" do
+      runner = LocalRunner.new(PARENT_OF_ONE, true)
+      status = runner.spawn([] of String, policy, output: :pipe, kill_descendants: true) do |process|
+        process.output.gets.should eq("ready")
+        process.terminate
+        read_to_end_within(process.output, 5.seconds).should_not be_nil
+        process.wait
+      end
+
+      status.exit_signal?.should eq(Signal::TERM)
+    end
+
+    it "ends the group after the block, also when the command has exited" do
+      reader, writer = IO.pipe
+      runner = LocalRunner.new(["/bin/sh", "-c", "sleep 60 & exit 0"], true)
+      runner.spawn([] of String, policy, output: writer, kill_descendants: true) do |process|
+        process.wait.success?.should be_true
+      end
+      writer.close
+
+      read_to_end_within(reader, 5.seconds).should_not be_nil, "the command's child outlived the block"
+    end
+
+    it "leaves the command in the caller's group by default" do
+      runner = LocalRunner.new(stdin_echo_command, true)
+      runner.spawn([] of String, policy, input: :pipe, output: :pipe) do |process|
+        Process.pgid(process.pid).should eq(Process.pgid)
+      end
+    end
+  end
+{% end %}
+
 describe "Cordon.spawn in the platform sandbox" do
   pending_reason = "no sandbox runner is available on this host"
+
+  {% unless flag?(:win32) %}
+    it "ends the processes the command started, with kill_descendants" do
+      pending!(pending_reason) unless Cordon.platform_runners.any?(&.available?)
+
+      policy = Cordon::Preset::System.for_current_platform
+      text = Cordon.spawn(PARENT_OF_ONE, policy, output: :pipe, error: :pipe, kill_descendants: true) do |process|
+        process.output.gets.should eq("ready")
+        process.terminate(graceful: false)
+        read_to_end_within(process.output, 5.seconds)
+      end
+
+      text.should_not be_nil, "the command's child outlived the kill"
+    end
+  {% end %}
 
   it "passes stdin and stdout through to the sandboxed command" do
     pending!(pending_reason) unless Cordon.platform_runners.any?(&.available?)

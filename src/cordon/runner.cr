@@ -58,9 +58,15 @@ module Cordon
     #   token = Cordon::Cancellation.new
     #   result = runner.run(["make"], policy, timeout: 10.minutes, cancel: token)
     #
-    # On macOS, killing the command leaves the processes it started running
-    # (see #spawn). If they keep the command's output open, the call gives
-    # up on it OUTPUT_GRACE after the kill and sets Result#descendants_remain?.
+    # The kill also ends the processes the command started. On macOS, one that
+    # left the command's process group (with setsid, as daemons do) survives;
+    # if it keeps the command's output open, the call gives up on it
+    # OUTPUT_GRACE after the kill and sets Result#descendants_remain?.
+    #
+    # On macOS, a command given *timeout* or *cancel* no longer receives the
+    # terminal's Ctrl-C, being in a process group of its own. A program that
+    # Ctrl-C ends would leave the command running: pass *cancel* and cancel
+    # it from Process.on_terminate.
     def run(command : Array(String), policy : Policy, shell : Bool = false, *,
             timeout : Time::Span? = nil, cancel : Cancellation? = nil) : Result
       if timeout && timeout <= Time::Span.zero
@@ -95,13 +101,23 @@ module Cordon
     # return), the process is killed if still running and waited for, and
     # the launcher's files are deleted. An exception from the block is then
     # re-raised. Killing the yielded process ends the sandboxed command on
-    # every platform; on macOS, processes the command started outlive it.
+    # every platform.
+    #
+    # Processes the command started end with it on Linux and Windows. On
+    # macOS they outlive it unless *kill_descendants* is true, which puts the
+    # command in a process group of its own. SpawnedProcess#terminate and the
+    # clean-up after the block then reach the whole group, except a process
+    # that left it with setsid. The command no longer receives the terminal's
+    # Ctrl-C, and is stopped if it reads from the terminal: use it with
+    # *input* closed or piped, and handle interrupts in the caller.
     def spawn(command : Array(String), policy : Policy, *, shell : Bool = false,
               input : Process::Stdio = Process::Redirect::Close,
               output : Process::Stdio = Process::Redirect::Close,
-              error : Process::Stdio = Process::Redirect::Close, & : SpawnedProcess -> T) : T forall T
+              error : Process::Stdio = Process::Redirect::Close,
+              kill_descendants : Bool = false, & : SpawnedProcess -> T) : T forall T
       invocation = launch(command, policy, shell)
-      process = start_spawned(invocation, input, output, error)
+      own_group = kill_descendants && leaves_descendants?
+      process = start_spawned(invocation, input, output, error, own_group)
       # Read by the ensure clause when the block leaves with break or return.
       finished = false # ameba:disable Lint/UselessAssign
       begin
@@ -132,6 +148,12 @@ module Cordon
     # *command* that breaks *shell*'s contract (see #run).
     protected abstract def launch(command : Array(String), policy : Policy, shell : Bool) : Launch
 
+    # Whether processes a command started outlive it when it is killed, so
+    # that ending them takes a process group.
+    protected def leaves_descendants? : Bool
+      false
+    end
+
     # Replaces the current process with *command*, inside the sandbox
     # described by *policy*. Used for self-relaunch (Cordon.relaunch) —
     # the caller does not resume; either the sandboxed command takes over
@@ -150,16 +172,19 @@ module Cordon
     protected def execute(invocation : Launch, timeout : Time::Span? = nil, cancel : Cancellation? = nil) : Result
       stdout = IO::Memory.new
       stderr = IO::Memory.new
+      own_group = leaves_descendants? && !(timeout.nil? && cancel.nil?)
 
-      process = Process.new(
-        invocation.argv[0],
-        invocation.argv[1..],
-        env: invocation.env,
-        clear_env: !invocation.env.nil?,
-        chdir: invocation.chdir,
-        output: stdout,
-        error: stderr
-      )
+      process = start_process(own_group) do
+        SpawnedProcess.new(
+          invocation.argv[0],
+          invocation.argv[1..],
+          env: invocation.env,
+          clear_env: !invocation.env.nil?,
+          chdir: invocation.chdir,
+          output: stdout,
+          error: stderr
+        )
+      end
 
       begin
         collect(process, stdout, stderr, timeout, cancel)
@@ -172,7 +197,7 @@ module Cordon
     # the Result. Process#wait returns once the process has exited and its
     # output has closed, so it runs in a fiber that the timer and the token
     # can overrule.
-    private def collect(process : Process, stdout : IO::Memory, stderr : IO::Memory,
+    private def collect(process : SpawnedProcess, stdout : IO::Memory, stderr : IO::Memory,
                         timeout : Time::Span?, cancel : Cancellation?) : Result
       exited = Channel(Process::Status | Exception).new(1)
       ::spawn do
@@ -196,7 +221,7 @@ module Cordon
     # what it wrote. If the output still hasn't closed OUTPUT_GRACE later,
     # something the process started holds it open: the wait is abandoned
     # and the output so far returned.
-    private def interrupted(process : Process, exited : Channel(Process::Status | Exception), cause : Symbol,
+    private def interrupted(process : SpawnedProcess, exited : Channel(Process::Status | Exception), cause : Symbol,
                             stdout : IO::Memory, stderr : IO::Memory) : Result
       kill_running(process)
       outcome = await_exit(exited, OUTPUT_GRACE, nil)
@@ -236,9 +261,10 @@ module Cordon
       end
     end
 
-    # Kills *process* without a grace period unless it has exited.
-    private def kill_running(process : Process) : Nil
-      return if process.terminated?
+    # Kills *process* without a grace period unless it has exited, and its
+    # group, if it leads one, in either case.
+    private def kill_running(process : SpawnedProcess) : Nil
+      return if process.terminated? && !process.leads_group?
 
       process.terminate(graceful: false)
     rescue RuntimeError
@@ -250,11 +276,24 @@ module Cordon
       status.normal_exit? ? status.exit_code : abnormal_exit_code(status)
     end
 
+    # Returns the process the block starts, leading a process group of its
+    # own if *own_group*.
+    private def start_process(own_group : Bool, & : -> SpawnedProcess) : SpawnedProcess
+      return yield unless own_group
+
+      process = ProcessGroup.start_in_own { yield }
+      process.leads_group = true
+      process
+    end
+
     # Starts *invocation*'s argv, deleting its files if the start fails.
-    private def start_spawned(invocation : Launch, input : Process::Stdio, output : Process::Stdio, error : Process::Stdio) : SpawnedProcess
-      SpawnedProcess.new(invocation.argv[0], invocation.argv[1..],
-        env: invocation.env, clear_env: !invocation.env.nil?, chdir: invocation.chdir,
-        input: input, output: output, error: error)
+    private def start_spawned(invocation : Launch, input : Process::Stdio, output : Process::Stdio,
+                              error : Process::Stdio, own_group : Bool) : SpawnedProcess
+      start_process(own_group) do
+        SpawnedProcess.new(invocation.argv[0], invocation.argv[1..],
+          env: invocation.env, clear_env: !invocation.env.nil?, chdir: invocation.chdir,
+          input: input, output: output, error: error)
+      end
     rescue ex
       invocation.delete_files
       raise ex
@@ -277,18 +316,12 @@ module Cordon
       invocation.delete_files
     end
 
-    # Kills *process* without a grace period unless it has exited, then
-    # waits for it. The block was the place for a graceful shutdown.
+    # Kills *process* and its group (see #kill_running), then waits for it.
+    # The block was the place for a graceful shutdown. A process that was
+    # waited for is left alone unless it led a group: on Windows it can no
+    # longer be queried.
     private def stop_spawned(process : SpawnedProcess) : Nil
-      return if process.waited?
-
-      unless process.terminated?
-        begin
-          process.terminate(graceful: false)
-        rescue RuntimeError
-          # The process exited between the check and the signal.
-        end
-      end
+      kill_running(process) if process.leads_group? || !process.waited?
       process.wait
     end
 
