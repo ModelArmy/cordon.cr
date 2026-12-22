@@ -18,13 +18,21 @@ module Cordon
   module CLI
     VERSION_BANNER = "cordon #{Cordon::VERSION} — platform-agnostic sandbox runner"
 
-    def self.run(argv : Array(String)) : Int32
+    # Exit codes of `cordon run` for a command that was killed: after
+    # --timeout (as `timeout(1)` exits) and after an interrupt (as shells
+    # report SIGINT).
+    TIMED_OUT_EXIT_CODE   = 124
+    INTERRUPTED_EXIT_CODE = 130
+
+    # Runs the CLI for *argv* and returns its exit code. Cancelling *interrupt*
+    # ends the command of `cordon run`, which then prints what it wrote.
+    def self.run(argv : Array(String), interrupt : Cancellation = Cancellation.new) : Int32
       return help(status: 0) if argv.empty?
 
       subcommand = argv.shift
 
       case subcommand
-      when "run"                  then cmd_run(argv)
+      when "run"                  then cmd_run(argv, interrupt)
       when "inspect"              then cmd_inspect(argv)
       when "check"                then cmd_check(argv)
       when "confirm"              then cmd_confirm(argv)
@@ -44,7 +52,7 @@ module Cordon
     #   cordon run --policy policy.json --allow-network -- curl https://example.com
     #   cordon run --policy policy.json --add brew -- brew list
 
-    private def self.cmd_run(argv : Array(String)) : Int32
+    private def self.cmd_run(argv : Array(String), interrupt : Cancellation) : Int32
       policy_path = nil
       allow_network_override = nil
       allow_gpu_override = nil
@@ -55,6 +63,7 @@ module Cordon
       venv_path = nil
       crystal_cache = nil
       shards_cache = nil
+      timeout_text = nil
       env_flags = [] of EnvFlag
       invalid_env = [] of String
 
@@ -125,6 +134,10 @@ module Cordon
           shards_cache = dir
         end
 
+        opts.on("--timeout SECONDS", "Kill the command after SECONDS (may be fractional); exit code #{TIMED_OUT_EXIT_CODE}") do |seconds|
+          timeout_text = seconds
+        end
+
         add_env_options(opts, env_flags, invalid_env)
 
         opts.on("-h", "--help", "Show this help") do
@@ -138,6 +151,9 @@ module Cordon
           exit 1
         end
       end
+
+      timeout = parse_timeout(timeout_text)
+      return 1 if timeout_text && timeout.nil?
 
       policy = load_policy(policy_path)
       return 1 if policy.nil?
@@ -157,16 +173,52 @@ module Cordon
         merged = apply_env_flags(merged, env_flags)
 
         begin
-          runner = Cordon.runner
-          result = runner.run(command, merged)
-          STDOUT.puts
-          STDOUT.print result.stdout
-          STDERR.print result.stderr
-          result.exit_code
+          result = Cordon.run(command, merged, timeout: timeout, cancel: interrupt)
+          report_result(result, timeout_text)
         rescue ex : RunnerUnavailableError | PolicyError | ArgumentError
           STDERR.puts "cordon: #{ex.message}"
           1
         end
+      end
+    end
+
+    # Returns *text* as a duration, or nil, after reporting it, when it is
+    # missing or not a positive, finite number of seconds.
+    private def self.parse_timeout(text : String?) : Time::Span?
+      return unless text
+
+      seconds = text.to_f?
+      if seconds && seconds.finite? && seconds > 0
+        seconds.seconds
+      else
+        STDERR.puts "cordon run: --timeout needs a positive number of seconds, got #{text.inspect}."
+        nil
+      end
+    end
+
+    # Prints what the command wrote, then a line for each way the run was cut
+    # short, and returns the exit code (see .exit_code_for).
+    private def self.report_result(result : Result, timeout_text : String?) : Int32
+      STDOUT.puts
+      STDOUT.print result.stdout
+      STDERR.print result.stderr
+      STDERR.puts "cordon: timed out after #{timeout_text} seconds; the command was killed." if result.timed_out?
+      STDERR.puts "cordon: interrupted; the command was killed." if result.cancelled?
+      STDERR.puts "cordon: processes started by the command may still be running." if result.descendants_remain?
+
+      exit_code_for(result)
+    end
+
+    # Returns the exit code of `cordon run` for *result*: 124 for a timeout
+    # and 130 for an interrupt, as `timeout(1)` and shells use, otherwise the
+    # command's own.
+    def self.exit_code_for(result : Result) : Int32
+      if result.timed_out?
+        TIMED_OUT_EXIT_CODE
+      elsif result.cancelled?
+        INTERRUPTED_EXIT_CODE
+      else
+        result.exit_code
       end
     end
 
@@ -735,6 +787,7 @@ module Cordon
           cordon run --add brew --add system --gpu -- bin/train --device metal
           cordon run --policy policy.json --add system --add system-dev -- cc -o hello hello.c
           cordon run --python-venv .venv -- python3 script.py
+          cordon run --policy policy.json --timeout 30 -- ./flaky-test
           cordon run --add brew --add system --crystal-cache ~/.cache/cordon/crystal -- crystal spec
           cordon run --add brew --add system --crystal-cache shared -- crystal spec
           cordon run --add brew --add system --crystal-cache shared --shards-cache ~/.cache/cordon/shards --allow-network -- shards install

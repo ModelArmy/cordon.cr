@@ -20,6 +20,16 @@ module Cordon
   # Abstract base for platform-specific sandbox runners.
   # Concrete subclasses translate a Policy into a native invocation.
   abstract class Runner
+    # Exit code of a run whose Cancellation was cancelled before it started.
+    NOT_STARTED_EXIT_CODE = 130
+
+    # Exit code reported for a killed command whose own status can't be
+    # collected: 128 + SIGKILL.
+    KILLED_EXIT_CODE = 137
+
+    # How long #run waits, after killing a command, for its output to close.
+    OUTPUT_GRACE = 2.seconds
+
     # Returns true if the underlying sandbox binary is present and usable.
     abstract def available? : Bool
 
@@ -35,10 +45,32 @@ module Cordon
     # If *shell* is false (the default), *command* is the literal argv —
     # command[0] is exec'd directly with command[1..] as its arguments, no
     # shell involved.
-    def run(command : Array(String), policy : Policy, shell : Bool = false) : Result
+    #
+    # *timeout* and *cancel* end a command that doesn't finish. Once
+    # *timeout* has passed, or *cancel* is cancelled, the command is killed
+    # without a grace period and the call returns the output written so far,
+    # with Result#timed_out? or Result#cancelled? set. Both also end a wait
+    # for output that stays open after the command exited, which only a
+    # process the command started can cause. A *cancel* that is already
+    # cancelled starts nothing. A non-positive *timeout* raises
+    # ArgumentError.
+    #
+    #   token = Cordon::Cancellation.new
+    #   result = runner.run(["make"], policy, timeout: 10.minutes, cancel: token)
+    #
+    # On macOS, killing the command leaves the processes it started running
+    # (see #spawn). If they keep the command's output open, the call gives
+    # up on it OUTPUT_GRACE after the kill and sets Result#descendants_remain?.
+    def run(command : Array(String), policy : Policy, shell : Bool = false, *,
+            timeout : Time::Span? = nil, cancel : Cancellation? = nil) : Result
+      if timeout && timeout <= Time::Span.zero
+        raise ArgumentError.new("timeout must be positive, got #{timeout}")
+      end
+      return Result.new(NOT_STARTED_EXIT_CODE, "", "", cancelled: true) if cancel.try(&.cancelled?)
+
       invocation = launch(command, policy, shell)
       begin
-        execute(invocation)
+        execute(invocation, timeout, cancel)
       ensure
         invocation.delete_files
       end
@@ -107,7 +139,7 @@ module Cordon
     abstract def exec(command : Array(String), policy : Policy) : NoReturn
 
     # Launches *invocation* as a subprocess, capturing stdout and stderr.
-    # stdin is inherited from the parent process.
+    # stdin is closed. *timeout* and *cancel* are as for #run.
     #
     # Exit code follows Unix convention:
     #   - Normal exit: the process's own exit code.
@@ -115,11 +147,11 @@ module Cordon
     #     sandbox-exec delivers a signal when a policy violation occurs at
     #     the process level (e.g. a required dylib cannot be loaded), so
     #     callers should treat exit codes ≥ 128 as likely sandbox violations.
-    protected def execute(invocation : Launch) : Result
+    protected def execute(invocation : Launch, timeout : Time::Span? = nil, cancel : Cancellation? = nil) : Result
       stdout = IO::Memory.new
       stderr = IO::Memory.new
 
-      status = Process.run(
+      process = Process.new(
         invocation.argv[0],
         invocation.argv[1..],
         env: invocation.env,
@@ -129,9 +161,93 @@ module Cordon
         error: stderr
       )
 
-      exit_code = status.normal_exit? ? status.exit_code : abnormal_exit_code(status)
+      begin
+        collect(process, stdout, stderr, timeout, cancel)
+      ensure
+        process.close
+      end
+    end
 
-      Result.new(exit_code, stdout.to_s, stderr.to_s)
+    # Waits for *process*, which writes to *stdout* and *stderr*, and builds
+    # the Result. Process#wait returns once the process has exited and its
+    # output has closed, so it runs in a fiber that the timer and the token
+    # can overrule.
+    private def collect(process : Process, stdout : IO::Memory, stderr : IO::Memory,
+                        timeout : Time::Span?, cancel : Cancellation?) : Result
+      exited = Channel(Process::Status | Exception).new(1)
+      ::spawn do
+        exited.send(process.wait)
+      rescue ex
+        exited.send(ex)
+      end
+
+      outcome = await_exit(exited, timeout, cancel)
+      case outcome
+      in Process::Status
+        Result.new(exit_code_of(outcome), stdout.to_s, stderr.to_s)
+      in Exception
+        raise outcome
+      in Symbol
+        interrupted(process, exited, outcome, stdout, stderr)
+      end
+    end
+
+    # Kills *process* after *cause* (:timed_out or :cancelled) and returns
+    # what it wrote. If the output still hasn't closed OUTPUT_GRACE later,
+    # something the process started holds it open: the wait is abandoned
+    # and the output so far returned.
+    private def interrupted(process : Process, exited : Channel(Process::Status | Exception), cause : Symbol,
+                            stdout : IO::Memory, stderr : IO::Memory) : Result
+      kill_running(process)
+      outcome = await_exit(exited, OUTPUT_GRACE, nil)
+      case outcome
+      in Process::Status
+        Result.new(exit_code_of(outcome), stdout.to_s, stderr.to_s,
+          timed_out: cause == :timed_out, cancelled: cause == :cancelled)
+      in Exception
+        raise outcome
+      in Symbol
+        Result.new(KILLED_EXIT_CODE, stdout.to_s, stderr.to_s,
+          timed_out: cause == :timed_out, cancelled: cause == :cancelled, descendants_remain: true)
+      end
+    end
+
+    # Returns what arrives first on *exited*, or :timed_out once *limit* has
+    # passed, or :cancelled once *cancel* is cancelled.
+    private def await_exit(exited : Channel(Process::Status | Exception), limit : Time::Span?,
+                           cancel : Cancellation?) : Process::Status | Exception | Symbol
+      signal = cancel.try(&.signal) || Channel(Nil).new
+      if limit
+        select
+        when result = exited.receive
+          result
+        when timeout(limit)
+          :timed_out
+        when signal.receive?
+          :cancelled
+        end
+      else
+        select
+        when result = exited.receive
+          result
+        when signal.receive?
+          :cancelled
+        end
+      end
+    end
+
+    # Kills *process* without a grace period unless it has exited.
+    private def kill_running(process : Process) : Nil
+      return if process.terminated?
+
+      process.terminate(graceful: false)
+    rescue RuntimeError
+      # The process exited between the check and the signal.
+    end
+
+    # Returns *status*'s exit code, or the code for an abnormal exit.
+    private def exit_code_of(status : Process::Status) : Int32
+      status.normal_exit? ? status.exit_code : abnormal_exit_code(status)
     end
 
     # Starts *invocation*'s argv, deleting its files if the start fails.

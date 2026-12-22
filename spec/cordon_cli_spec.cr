@@ -110,6 +110,33 @@ describe Cordon::CLI do
       result.should eq(1)
     end
 
+    it "returns 1 when --timeout is not a positive number of seconds" do
+      ["abc", "0", "-1", "nan", "inf", ""].each do |text|
+        Cordon::CLI.run(["run", "--timeout", text, "--", "echo", "hi"]).should eq(1)
+      end
+    end
+
+    it "ends a command when the interrupt token is cancelled and exits 130" do
+      pending!("no sandbox runner is available on this host") unless Cordon.platform_runners.any?(&.available?)
+
+      token = Cordon::Cancellation.new
+      spawn do
+        sleep 1.second
+        token.cancel
+      end
+      command = {% if flag?(:win32) %} ["ping.exe", "-n", "60", "127.0.0.1"] {% else %} ["sleep", "60"] {% end %}
+
+      Cordon::CLI.run(["run", "--add", "system", "--"] + command, token).should eq(130)
+    end
+
+    it "kills a command after --timeout and exits 124" do
+      pending!("no sandbox runner is available on this host") unless Cordon.platform_runners.any?(&.available?)
+
+      command = {% if flag?(:win32) %} ["ping.exe", "-n", "60", "127.0.0.1"] {% else %} ["sleep", "60"] {% end %}
+
+      Cordon::CLI.run(["run", "--add", "system", "--timeout", "1.5", "--"] + command).should eq(124)
+    end
+
     {% if flag?(:linux) || flag?(:darwin) %}
       it "accepts system-dev as a preset name" do
         Cordon::CLI.run(["inspect", "--platform", "linux", "--add", "system-dev"]).should eq(0)
@@ -126,6 +153,17 @@ describe Cordon::CLI do
 
     it "returns 1 for --unset-env with '='" do
       Cordon::CLI.run(["run", "--unset-env", "KEY=value", "--", "echo", "hi"]).should eq(1)
+    end
+  end
+
+  describe ".exit_code_for" do
+    it "gives the command's own exit code to a run that was not cut short" do
+      Cordon::CLI.exit_code_for(Cordon::Result.new(3, "", "")).should eq(3)
+    end
+
+    it "gives 124 to a timeout and 130 to an interrupt, whatever the killed command's code" do
+      Cordon::CLI.exit_code_for(Cordon::Result.new(137, "", "", timed_out: true)).should eq(124)
+      Cordon::CLI.exit_code_for(Cordon::Result.new(137, "", "", cancelled: true)).should eq(130)
     end
   end
 
