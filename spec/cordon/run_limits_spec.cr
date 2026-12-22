@@ -5,7 +5,12 @@ require "../spec_helper"
 private class LimitsRunner < Cordon::Runner
   getter files = [] of String
 
-  def initialize(@argv : Array(String))
+  def initialize(@argv : Array(String), @leaves_descendants : Bool = false)
+  end
+
+  # True makes #run use a process group, as SandboxExec does.
+  protected def leaves_descendants? : Bool
+    @leaves_descendants
   end
 
   def available? : Bool
@@ -191,6 +196,74 @@ describe Cordon::Runner do
   end
 end
 
+{% unless flag?(:win32) %}
+  # A shell that prints its own and its background child's process ID and
+  # waits; and one that exits at once, leaving the child holding the output.
+  private WAITING_PARENT = ["sh", "-c", "sleep 60 & echo $$ $!; wait"]
+  private EXITING_PARENT = ["sh", "-c", "sleep 60 & echo $$ $!"]
+
+  private def pids_in(result : Cordon::Result) : {Int64, Int64}
+    parent, child = result.stdout.split.map(&.to_i64)
+    {parent, child}
+  end
+
+  # A process no longer running may stay listed until its parent collects it.
+  private def running?(pid : Int64) : Bool
+    output = IO::Memory.new
+    Process.run("ps", ["-o", "stat=", "-p", pid.to_s], output: output)
+    state = output.to_s.strip
+    !state.empty? && !state.starts_with?('Z')
+  end
+
+  describe "Cordon::Runner#run with a process group" do
+    it "is supported by this Crystal" do
+      Cordon::ProcessGroup::SUPPORTED.should be_true
+    end
+
+    it "ends what the command started when it times out" do
+      result, elapsed = timed_run(LimitsRunner.new(WAITING_PARENT, true), timeout: 1.second)
+      parent, child = pids_in(result)
+
+      result.timed_out?.should be_true
+      result.descendants_remain?.should be_false
+      result.exit_code.should eq(Cordon::Runner::KILLED_EXIT_CODE)
+      elapsed.should be < 1.second + Cordon::Runner::OUTPUT_GRACE
+      running?(parent).should be_false
+      running?(child).should be_false
+    end
+
+    it "ends what the command started when the token is cancelled" do
+      token = Cordon::Cancellation.new
+      spawn do
+        sleep 500.milliseconds
+        token.cancel
+      end
+      result, _ = timed_run(LimitsRunner.new(WAITING_PARENT, true), cancel: token)
+
+      result.cancelled?.should be_true
+      result.descendants_remain?.should be_false
+      running?(pids_in(result)[1]).should be_false
+    end
+
+    it "ends what a command that already exited left behind" do
+      result, _ = timed_run(LimitsRunner.new(EXITING_PARENT, true), timeout: 1.second)
+
+      result.timed_out?.should be_true
+      result.descendants_remain?.should be_false
+      result.exit_code.should eq(0)
+      running?(pids_in(result)[1]).should be_false
+    end
+
+    it "uses no group without a timeout or a token" do
+      command = ["sh", "-c", "ps -o pgid= -p $$"]
+      own_group = Process.pgid.to_s
+
+      timed_run(LimitsRunner.new(command, true))[0].stdout.strip.should eq(own_group)
+      timed_run(LimitsRunner.new(command, true), timeout: 30.seconds)[0].stdout.strip.should_not eq(own_group)
+    end
+  end
+{% end %}
+
 describe "Cordon.run with a timeout in the platform sandbox" do
   pending_reason = "no sandbox runner is available on this host"
 
@@ -206,6 +279,19 @@ describe "Cordon.run with a timeout in the platform sandbox" do
     result.descendants_remain?.should be_false, describe_result(result)
     elapsed.should be < 30.seconds
   end
+
+  {% unless flag?(:win32) %}
+    it "ends the processes the command started" do
+      pending!(pending_reason) unless Cordon.platform_runners.any?(&.available?)
+
+      policy = Cordon::Preset::System.for_current_platform
+      result = Cordon.run(["/bin/sh", "-c", "echo partial; sleep 60 & wait"], policy, timeout: 2.seconds)
+
+      result.timed_out?.should be_true, describe_result(result)
+      result.descendants_remain?.should be_false, describe_result(result)
+      result.stdout.strip.should eq("partial")
+    end
+  {% end %}
 
   it "stops when the token is cancelled" do
     pending!(pending_reason) unless Cordon.platform_runners.any?(&.available?)

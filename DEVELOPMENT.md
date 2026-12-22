@@ -231,7 +231,7 @@ flowchart TD
 
 Platform|Launcher holds               |Why killing it ends the command                                                                                                                                                                                                                                                                                                  
 --------|-----------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-macOS   |the command itself           |`sandbox-exec` replaces itself with the command: same process.                                                                                                                                                                                                                                                                   
+macOS   |the command itself           |`sandbox-exec` replaces itself with the command: same process. What the command started ends too only with `kill_descendants: true` (see [Process groups on macOS](#process-groups-on-macos)).                                                                                                                                                                                                                                                                   
 Linux   |bwrap, the command's ancestor|`--die-with-parent` makes the kernel kill bwrap's inner process, the PID namespace's init, when bwrap dies; every process in the namespace dies with it.                                                                                                                                                                         
 Windows |`wxc-exec.exe`               |MXC assigns the child to a job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` before it runs. Killing `wxc-exec.exe` closes the job's last handle, which kills the whole tree. With stdout or stderr not a terminal, `wxc-exec` passes its own standard handles straight to the child, so the caller's pipes reach the command.
 
@@ -257,7 +257,7 @@ flowchart TD
     C --> D["Fiber: process.wait<br/>returns on exit and closed output"]
     D --> E{{"select: exited,<br/>timeout, or token?"}}
     E -->|Exited| F["Result with the real status"]
-    E -->|"Timeout / token"| G["Kill unless exited"]
+    E -->|"Timeout / token"| G["Kill the command<br/>and what it started"]
     G --> H{{"wait returns within<br/>OUTPUT_GRACE?"}}
     H -->|Yes| I["Result with the status the kill gave,<br/>flagged"]
     H -->|No| J["Result, exit code 137, flagged,<br/>descendants_remain"]
@@ -265,15 +265,38 @@ flowchart TD
 
 **Why `Process.new` with `IO::Memory`, as before, and not `:pipe`.** `Process#wait` closes the process's own pipes when it returns. Draining `:pipe` outputs in our own fibers while another fiber waits would race: output the child wrote just before exiting, and not yet read, would be lost. With an `IO` for `output:` and `error:`, Crystal copies the pipes in its own fibers and `wait` first waits for them, so it returns only once the process has exited *and* its output has closed. That is the mechanism `Process.run` uses, and the one already proven on all three platforms. It also means one `select` on the wait, the timer and the token covers both a command that runs on and one that has exited but whose output stays open.
 
-**Why the wait is bounded after a kill.** On macOS, killing the command leaves the processes it started running (see "Spawned descendants on macOS" under Known limitations). If one keeps the output open, `wait` never returns, and `run` would hang in exactly the case the caller was trying to escape. So after the kill `run` waits `OUTPUT_GRACE` (2 seconds) and then abandons the wait: the fiber stays blocked until those processes exit, which leaks a fiber and its two buffers, and the output so far is returned with `descendants_remain?` set. The flag is a detection, not a guarantee: a descendant that doesn't hold the output open isn't seen. Linux's PID namespace and Windows' job object end the whole tree, so the flag stays false there. The status of the killed command can't be collected in that case, so `exit_code` is `KILLED_EXIT_CODE` (137, what the kill gives on Unix).
+**Why the wait is bounded after a kill.** On macOS, a process that left the command's group survives the kill (see [Process groups on macOS](#process-groups-on-macos)). If it keeps the output open, `wait` never returns, and `run` would hang in exactly the case the caller was trying to escape. So after the kill `run` waits `OUTPUT_GRACE` (2 seconds) and then abandons the wait: the fiber stays blocked until that process exits, which leaks a fiber and its two buffers, and the output so far is returned with `descendants_remain?` set. The flag is a detection, not a guarantee: a descendant that doesn't hold the output open isn't seen. Linux's PID namespace and Windows' job object end the whole tree, so the flag stays false there. The status of the killed command can't be collected in that case, so `exit_code` is `KILLED_EXIT_CODE` (137, what the kill gives on Unix).
 
 **Why a `Cancellation` class and not a `Channel`.** A closed channel is the mechanism underneath (a `select` can wait on it, closing is idempotent, and it wakes every waiter at once), but the class gives callers a name, `cancel` and `cancelled?`, and keeps the mechanism free to change. It is created by the caller because the caller is the one who knows what interrupts it; the application's interrupt manager only has to call `cancel`.
 
 **A token that is already cancelled starts nothing.** `run` returns before `launch`, so it neither creates launcher files nor reports an unavailable runner or a policy it can't express. The result is flagged `cancelled?` with exit code 130 (`NOT_STARTED_EXIT_CODE`), the code shells report for an interrupt.
 
-**The CLI owns the signal handler, the library never does.** `Process.on_terminate` is process-global, so a library that installed one would take it from the application, and the spec runner's own. `cordon_main.cr` installs it for the `run` subcommand only, so `check` and `confirm` keep the default, which stops the program at once, and passes the token to `CLI.run`. `cordon run` prints the output, then a line saying what happened, and exits `124` for `--timeout` (as `timeout(1)` does) or `130` for an interrupt, whatever code the killed command had. On macOS, a terminal's Ctrl-C also reaches the command directly, since it shares the foreground process group; the command usually dies first and `run` still reports the interrupt. On Linux, bwrap's new session (`new_session`, on by default) keeps the terminal away from the command, so the token is what stops it.
+**The CLI owns the signal handler, the library never does.** `Process.on_terminate` is process-global, so a library that installed one would take it from the application, and the spec runner's own. `cordon_main.cr` installs it for the `run` subcommand only, so `check` and `confirm` keep the default, which stops the program at once, and passes the token to `CLI.run`. `cordon run` prints the output, then a line saying what happened, and exits `124` for `--timeout` (as `timeout(1)` does) or `130` for an interrupt, whatever code the killed command had. The terminal's Ctrl-C doesn't reach the command itself: on macOS it runs in its own process group, and on Linux in bwrap's new session (`new_session`, on by default). The token is what stops it.
 
 **stdin is closed.** `run` has always given the command a closed stdin (`Process.run`'s default), not an inherited one, and still does.
+
+### Process groups on macOS
+
+On Linux and Windows the sandbox ends everything the command started. On macOS nothing does: `sandbox-exec` becomes the command, and killing it leaves its children to `launchd`. So there Cordon can start the command in a process group of its own and signal the group. `SandboxExec#leaves_descendants?` says that the platform needs this; the other runners never use a group.
+
+What a kill ends on macOS, measured under Cordon's own profile (macOS 27):
+
+Process                                   |Kill the command|Kill its group
+------------------------------------------|----------------|--------------
+the command                               |ends            |ends
+a background child                        |survives        |ends
+an orphan (its parent has already exited) |survives        |ends
+a process that called `setsid`            |survives        |survives
+
+**When a group is used.** A command in its own group no longer receives the terminal's Ctrl-C, and is stopped if it reads from the terminal. A caller that Ctrl-C ends would then leave the command running. So a group is used only when the caller has taken charge of stopping the command: `run` with `timeout:` or `cancel:`, and `spawn` with `kill_descendants: true`. A plain `run` or `spawn` behaves as it would without this feature. The CLI's `run` always passes a token, which its own interrupt handler cancels.
+
+**Starting one takes an extension of Crystal's internals.** `Process.new` has no option for it, and the parent can't do it afterwards: `setpgid(2)` fails once the child has called `exec`, which is before `Process.new` returns. Between fork and exec Crystal runs `Crystal::System::Process.try_replace`; `src/cordon/process_group.cr` extends that method to call `setpgid(0, 0)` first, when a flag on the current fiber asks for it. The flag is on the fiber because `Process.new` forks from the fiber that calls it, so processes started elsewhere at the same time are unaffected. The extension compiles into every program that uses Cordon and does nothing unless the flag is set.
+
+**If Crystal changes that method,** the extension is left out at compile time (`ProcessGroup::SUPPORTED` is false) and a kill reaches the command only, with `descendants_remain?` reporting survivors that hold the output. A spec on `SUPPORTED` fails, so CI shows it. Once Crystal offers the option itself, use that and delete the extension.
+
+**Signalling safely.** A group outlives its leader, which is what lets a kill reach the children of a command that has already exited. The kernel doesn't reuse a process ID while a group has that number, so if the command is gone but its ID is in use, the group has ended and the number is a stranger's: `ProcessGroup.signal` then does nothing. The command is also killed directly after its group, because it may have moved to another group.
+
+**What escapes.** A process that calls `setsid` leaves the group. Listing the command's descendants just before the kill would catch one whose parent is still alive, but not a daemon, whose parent has exited; it would also need `libproc` bindings and race with new forks. It isn't done.
 
 ### Self-relaunch (`Cordon.relaunch`)
 
@@ -798,7 +821,7 @@ Call `available?` before use and surface a clear error if it returns false.
 
 **Windows.** Windows 11 with the process security environment only; Windows Server and older builds are unsupported. See [Windows: the Mxc runner](#windows-the-mxc-runner).
 
-**Spawned descendants on macOS.** Killing a spawned or timed-out command on macOS ends that process only; any process it started keeps running. `run` bounds its wait for the output and sets `descendants_remain?` when it had to (see [Timeouts and cancellation](#timeouts-and-cancellation-runnerrun)); finding and killing the descendants themselves is not done. Such orphans stay inside the sandbox, since Seatbelt confinement is inherited, but they can hold the caller's pipes open: reading to end of file then blocks, and if the caller passed an `IO` rather than `:pipe`, Crystal's copying fibers keep `wait` from returning. Linux (PID namespace) and Windows (job object) end the whole tree. Killing a process group would catch most descendants, but Crystal's `Process.new` cannot start one (it would take a custom `posix_spawn` with `POSIX_SPAWN_SETPGROUP`), and a descendant can leave its group with `setsid()`; macOS offers ordinary processes nothing like a PID namespace or job object ([#47](https://github.com/ModelArmy/cordon.cr/issues/47)).
+**Descendants on macOS.** A process that called `setsid`, as daemons do, survives the kill of the command that started it. After a plain `spawn`, without `kill_descendants: true`, so does everything else the command started. Survivors stay inside the sandbox, since Seatbelt confinement is inherited, but they can hold the caller's pipes open: reading to end of file then blocks, and if the caller passed an `IO` rather than `:pipe`, Crystal's copying fibers keep `wait` from returning. `run` bounds its wait and sets `descendants_remain?`, which misses a survivor that has closed the output. macOS offers ordinary processes nothing like a PID namespace or job object ([#47](https://github.com/ModelArmy/cordon.cr/issues/47)); see [Process groups on macOS](#process-groups-on-macos).
 
 **Nesting on macOS.** Cordon's own suite cannot run inside Cordon on macOS: its enforcement specs would start `sandbox-exec` inside a sandbox, and an attempt hung. Test sandboxed Crystal work in another project instead.
 

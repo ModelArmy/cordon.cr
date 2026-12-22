@@ -195,7 +195,12 @@ if result.timed_out? || result.cancelled?
 end
 ```
 
-A killed command has no grace period, and its `exit_code` is the signal's (137 on Unix). A token stays cancelled for good, may be shared by several runs, and is safe to cancel from any fiber; a run given a cancelled token starts nothing, and returns exit code 130. On macOS, processes the command started outlive it; if they keep the command's output open, `run` stops waiting for the output 2 seconds after the kill and `result.descendants_remain?` is true. Linux and Windows end the whole tree.
+A killed command has no grace period, and its `exit_code` is the signal's (137 on Unix). A token stays cancelled for good, may be shared by several runs, and is safe to cancel from any fiber; a run given a cancelled token starts nothing, and returns exit code 130. Processes the command started are killed with it.
+
+Two things differ on macOS:
+
+- A process that detached itself with `setsid`, as daemons do, survives. If it keeps the command's output open, `run` stops waiting for the output 2 seconds after the kill and `result.descendants_remain?` is true.
+- A command given a *timeout* or a token no longer receives the terminal's Ctrl-C. If Ctrl-C ends your program, the command keeps running, so pass a token and cancel it from `Process.on_terminate`, as above.
 
 ### Talking to a running command
 
@@ -208,7 +213,9 @@ reply = Cordon.spawn(["cat"], policy, input: :pipe, output: :pipe) do |process|
 end
 ```
 
-The redirects go to `Process.new` unchanged. When the block ends, by returning, raising or `break`, the process is killed if it is still running and waited for, and any exception from the block is re-raised; the block's value is returned. Calling `process.wait` inside the block is safe. Killing the yielded process ends the sandboxed command on every platform, though on macOS processes it started keep running.
+The redirects go to `Process.new` unchanged. When the block ends, by returning, raising or `break`, the process is killed if it is still running and waited for, and any exception from the block is re-raised; the block's value is returned. Calling `process.wait` inside the block is safe. Killing the yielded process ends the sandboxed command on every platform.
+
+On Linux and Windows, processes the command started end with it. On macOS they keep running unless you pass `kill_descendants: true`. The command then no longer receives the terminal's Ctrl-C and can't read from the terminal, so give it a piped or closed stdin and handle interrupts in your program.
 
 ### Inspecting the generated invocation
 

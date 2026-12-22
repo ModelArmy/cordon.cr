@@ -183,6 +183,12 @@ module Cordon
       BINARY
     end
 
+    # sandbox-exec becomes the command, and macOS has nothing like a PID
+    # namespace or job object to end what it started.
+    protected def leaves_descendants? : Bool
+      true
+    end
+
     def exec(command : Array(String), policy : Policy) : NoReturn
       raise RunnerUnavailableError.new(
         "#{BINARY} not found. It should be present at /usr/bin/sandbox-exec on macOS."

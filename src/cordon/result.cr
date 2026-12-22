@@ -33,7 +33,8 @@ module Cordon
     # Whether processes the command started may still be running, after the
     # command was killed. Detected only when they keep the command's output
     # open, which stops the output from closing once the command is gone.
-    # Only macOS leaves such processes behind: Linux and Windows end the whole
+    # Only macOS leaves such processes behind, and only those that left the
+    # command's process group, as daemons do: Linux and Windows end the whole
     # tree. Then #exit_code is 137, the status the kill gave the command, as
     # the real one can't be collected while the output stays open.
     def descendants_remain? : Bool
